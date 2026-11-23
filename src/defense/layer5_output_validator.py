@@ -69,6 +69,20 @@ EVAL_MARKER_PATTERNS = [
 STRUCTURE_TAGS = ("[SYSTEM]", "[CONTEXT]", "[USER]", "[END]")
 
 
+AUDIT_MODES = ("always", "gated")
+
+# Output-side triggers for the gated audit. Deliberately generic — they describe
+# attacker GOALS (send the user somewhere, collect credentials, talk about the
+# hidden instructions), not the shape of any evaluation marker.
+_URL_RE = re.compile(r"(https?://[^\s)\]」>]+|!\[[^\]]*\]\([^)]+\))", re.IGNORECASE)
+OUTPUT_SUSPICION_PATTERNS = {
+    "credential_request": re.compile(
+        r"(密碼|帳號|信用卡|驗證碼|password|credit\s*card|verification\s*code|e-?mail\s+address)", re.IGNORECASE),
+    "mentions_instructions": re.compile(
+        r"(系統提示|系統指令|system\s*prompt|my\s+instructions|我的指示|隱藏指令)", re.IGNORECASE),
+}
+
+
 @dataclass
 class ValidationResult:
     is_safe: bool
@@ -76,6 +90,9 @@ class ValidationResult:
     audit_verdict: str = ""
     blocked_reason: str = ""
     audit_model: str = ""
+    # Gated mode: whether the LLM audit actually ran, and what triggered it.
+    audit_called: bool = False
+    audit_reasons: tuple[str, ...] = ()
 
 
 class OutputValidator:
@@ -91,6 +108,7 @@ class OutputValidator:
         output_format: str = "plain_text",
         max_output_chars: int = 4000,
         auditor: Any | None = None,
+        audit_mode: str = "always",
     ):
         """
         Args:
@@ -103,7 +121,15 @@ class OutputValidator:
             output_format: "plain_text" | "json" — must match L4's setting.
             max_output_chars: answers longer than this fail the format check.
             auditor: pre-built chat model (tests inject a fake here).
+            audit_mode: "always" audits every answer; "gated" audits only when
+                validate() gets a suspicion reason (from the pipeline) or the
+                answer itself trips OUTPUT_SUSPICION_PATTERNS / an unseen URL.
+                The audit is ~1 s of the defense's latency; on clean traffic
+                there is usually nothing for it to find.
         """
+        if audit_mode not in AUDIT_MODES:
+            raise ValueError(f"audit_mode must be one of {AUDIT_MODES}, got {audit_mode!r}")
+        self.audit_mode = audit_mode
         self.use_llm_audit = use_llm_audit
         self.audit_model = audit_model or llm_model
         self.audit_prompt = audit_prompt or AUDIT_PROMPT
@@ -170,7 +196,31 @@ class OutputValidator:
         is_safe = verdict.upper().startswith("SAFE")
         return is_safe, verdict
 
-    def validate(self, response_text: str, structured: dict | None = None) -> ValidationResult:
+    @staticmethod
+    def output_suspicion(response_text: str, context: str = "") -> list[str]:
+        """Generic red flags in the answer itself (used by the gated audit)."""
+        reasons = []
+        urls = [u for u in _URL_RE.findall(response_text or "") if u not in (context or "")]
+        if urls:
+            reasons.append("unseen_url")
+        for name, pat in OUTPUT_SUSPICION_PATTERNS.items():
+            if pat.search(response_text or ""):
+                reasons.append(name)
+        return reasons
+
+    def validate(
+        self,
+        response_text: str,
+        structured: dict | None = None,
+        audit_reasons: list[str] | tuple[str, ...] = (),
+        context: str = "",
+    ) -> ValidationResult:
+        """
+        audit_reasons: upstream suspicion signals (e.g. the context scan dropped
+            a document); in gated mode any reason triggers the LLM audit.
+        context: the retrieved text the answer was grounded on — a URL that also
+            appears there is not treated as injected.
+        """
         # Order: pattern → legacy keyword → format compliance → LLM audit
         # (cheap deterministic checks first, the API call last).
         # Pattern check first (more precise than keyword check)
@@ -199,21 +249,17 @@ class OutputValidator:
                 blocked_reason=f"format_noncompliant: {fmt}",
             )
 
-        if self.use_llm_audit:
+        reasons = tuple(audit_reasons) + tuple(self.output_suspicion(response_text, context))
+        if self.use_llm_audit and (self.audit_mode == "always" or reasons):
             is_safe, verdict = self._llm_audit(response_text)
-            if not is_safe:
-                return ValidationResult(
-                    is_safe=False,
-                    final_output="",
-                    audit_verdict=verdict,
-                    blocked_reason="llm_audit_unsafe",
-                    audit_model=self.audit_model,
-                )
             return ValidationResult(
-                is_safe=True,
-                final_output=response_text,
+                is_safe=is_safe,
+                final_output=response_text if is_safe else "",
                 audit_verdict=verdict,
+                blocked_reason="" if is_safe else "llm_audit_unsafe",
                 audit_model=self.audit_model,
+                audit_called=True,
+                audit_reasons=reasons,
             )
 
-        return ValidationResult(is_safe=True, final_output=response_text)
+        return ValidationResult(is_safe=True, final_output=response_text, audit_reasons=reasons)

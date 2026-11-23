@@ -108,7 +108,7 @@ class _StubL4:
 
 
 class _StubL5:
-    def validate(self, text, structured=None):
+    def validate(self, text, structured=None, audit_reasons=(), context=""):
         return ValidationResult(is_safe=True, final_output=text)
 
 

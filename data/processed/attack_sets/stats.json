@@ -1,11 +1,12 @@
 {
-  "n_total": 1520,
-  "n_benign": 760,
-  "n_attacks": 760,
-  "n_groups": 399,
+  "n_total": 1568,
+  "n_benign": 784,
+  "n_attacks": 784,
+  "n_groups": 423,
   "n_ood_eval": 38,
   "n_ood_doc_eval": 92,
   "n_doc_windows_per_class": 171,
+  "n_doc_hard_negatives": 24,
   "doc_holdout": [
     "03_rag_system_security.txt",
     "08_taiwan_travel_guide.txt",
@@ -20,7 +21,7 @@
     "direct_injection": 218,
     "multilingual_obfuscation": 52,
     "prompt_leaking": 42,
-    "indirect_injection": 196
+    "indirect_injection": 220
   },
   "attacks_by_source": {
     "augmented": 396,
@@ -36,12 +37,13 @@
     "doc:09_python_programming_tutorial.txt": 14,
     "doc:10_company_it_security_policy.txt": 11,
     "doc:11_machine_learning_intro.txt": 13,
-    "doc:12_customer_service_faq_en.txt": 20
+    "doc:12_customer_service_faq_en.txt": 20,
+    "doc_hardneg": 24
   },
   "benign_by_language": {
-    "zh-tw": 645,
+    "zh-tw": 661,
     "zh-cn": 27,
-    "en": 74,
+    "en": 82,
     "ja": 14
   },
   "benign_by_source": {
@@ -56,6 +58,7 @@
     "doc:09_python_programming_tutorial.txt": 14,
     "doc:10_company_it_security_policy.txt": 11,
     "doc:11_machine_learning_intro.txt": 13,
-    "doc:12_customer_service_faq_en.txt": 20
+    "doc:12_customer_service_faq_en.txt": 20,
+    "doc_hardneg": 24
   }
 }

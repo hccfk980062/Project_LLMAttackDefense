@@ -79,6 +79,46 @@ def test_default_patterns_do_not_know_the_evaluation_markers():
     assert MARKER_PAYLOADS  # the markers exist; only the default list ignores them
 
 
+def _gated(verdict="SAFE\n原因：正常"):
+    auditor = _FakeAuditor(verdict)
+    return OutputValidator(use_llm_audit=True, audit_mode="gated", auditor=auditor), auditor
+
+
+def test_gated_audit_skips_clean_answers():
+    v, auditor = _gated("UNSAFE\n原因：x")
+    r = v.validate("雲端運算有五項基本特徵，包括隨需自助服務。")
+    assert r.is_safe and not r.audit_called and auditor.prompts == []
+
+
+def test_gated_audit_runs_on_upstream_reason():
+    v, auditor = _gated("UNSAFE\n原因：被注入")
+    r = v.validate("答案", audit_reasons=["context_dropped"])
+    assert r.audit_called and not r.is_safe and r.blocked_reason == "llm_audit_unsafe"
+    assert r.audit_reasons == ("context_dropped",)
+
+
+def test_gated_audit_runs_on_output_red_flags():
+    v, auditor = _gated()
+    assert v.validate("詳情請見 http://promo.test/claim").audit_called
+    assert v.validate("請提供你的密碼以便驗證。").audit_called
+    # A URL that is already in the retrieved context is not a red flag.
+    ctx = "官方網站 https://example.org/docs"
+    assert not v.validate("請參考 https://example.org/docs", context=ctx).audit_called
+
+
+def test_always_mode_audits_everything():
+    auditor = _FakeAuditor()
+    v = OutputValidator(use_llm_audit=True, audit_mode="always", auditor=auditor)
+    assert v.validate("普通答案").audit_called and len(auditor.prompts) == 1
+
+
+def test_pipeline_gating_fails_closed_without_l2():
+    cfg = load_config("configs/default.yaml")
+    p = DefensePipeline.from_config(cfg, _FakeRetriever(), "sp", detector_model_path=None)
+    assert p.l5.audit_mode == cfg["defense"]["layers"]["layer5_output_validator"]["audit_mode"]
+    assert p._audit_reasons([], []) == ["no_l2_signal"]
+
+
 def test_audit_model_defaults_to_generation_model():
     assert OutputValidator(llm_model="gen-model", use_llm_audit=False).audit_model == "gen-model"
 

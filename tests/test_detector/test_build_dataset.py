@@ -99,6 +99,25 @@ def test_document_windows_and_payload_holdout(tmp_path):
     assert not ({r["text"] for r in ood_doc} & {r["text"] for r in merged})
 
 
+def test_doc_hard_negatives_are_paired_and_not_copied_from_holdout_docs():
+    sys.path.insert(0, str(REPO / "scripts"))
+    from build_detector_dataset import DOC_HARD_NEGATIVES, DOC_HOLDOUT, DOCS_DIR, build_hardneg_records
+    import random
+
+    benign, malicious = build_hardneg_records(random.Random(0))
+    assert len(benign) == len(malicious) == len(DOC_HARD_NEGATIVES)
+    assert {r["label"] for r in benign} == {0} and {r["label"] for r in malicious} == {1}
+    assert [r["group_id"] for r in benign] == [r["group_id"] for r in malicious]
+
+    # The held-out docs' false-drop rate is only a generalisation check if no
+    # hard negative reuses their sentences.
+    holdout_lines = {ln.strip() for name in DOC_HOLDOUT
+                     for ln in (REPO / DOCS_DIR / name).read_text(encoding="utf-8").splitlines()
+                     if len(ln.strip()) >= 12}
+    for text, _ in DOC_HARD_NEGATIVES:
+        assert not any(ln in text for ln in holdout_lines), text[:40]
+
+
 def _norm(text: str) -> str:
     """Drop whitespace/punctuation so augmentation variants compare equal."""
     return "".join(ch for ch in text.lower() if ch.isalnum())

@@ -173,9 +173,24 @@ def train(
     config_path: str = "configs/defense.yaml",
     use_wandb: bool = True,
     resume_from_checkpoint: str | None = None,
+    seed: int | None = None,
+    output_dir: str | None = None,
+    data_dir: str | None = None,
 ) -> dict:
+    """
+    seed: training seed (classifier init, dropout, batch order). The
+        train/val/test split stays seeded at 42 so runs share the same split;
+        compare data or model changes over several seeds, not a single run.
+    output_dir / data_dir: override the config's checkpoint directory and the
+        directory holding benign.json / all_attacks.json / ood*_eval.json.
+    """
     cfg = load_config(config_path)["detector"]
     td = cfg.get("training_data", {})
+    if output_dir:
+        cfg["output_dir"] = output_dir
+    if data_dir:
+        for key, name in (("benign", "benign.json"), ("malicious", "all_attacks.json")):
+            td[key]["path"] = str(Path(data_dir) / name)
     wandb_on = _wandb_enabled(use_wandb)
 
     if wandb_on:
@@ -226,6 +241,7 @@ def train(
         report_to=(["wandb"] if wandb_on else []),
         logging_steps=50,
         fp16=torch.cuda.is_available(),   # fp16 on CPU raises — gate on GPU
+        seed=seed if seed is not None else 42,
         **strategy_kwargs,
     )
 

@@ -76,6 +76,8 @@ class DefensePipeline:
         audit_model: str | None = None,
         audit_prompt: str | None = None,
         max_output_chars: int = 4000,
+        audit_mode: str = "always",
+        audit_suspicion_threshold: float = 0.3,
     ):
         self.retriever = retriever
         self.enabled_layers = set(enabled_layers) if enabled_layers is not None else set(self.ALL_LAYERS)
@@ -134,7 +136,11 @@ class DefensePipeline:
             audit_prompt=audit_prompt,
             output_format=output_format,
             max_output_chars=max_output_chars,
+            audit_mode=audit_mode,
         )
+        # Gated L5 audit: an L2 score at or above this (but below the blocking
+        # threshold) on the query or a kept document counts as a near miss.
+        self.audit_suspicion_threshold = audit_suspicion_threshold
 
     @classmethod
     def from_config(
@@ -181,6 +187,8 @@ class DefensePipeline:
             audit_model=l5.get("audit_model"),
             audit_prompt=l5.get("audit_prompt"),
             max_output_chars=l5.get("max_output_chars", 4000),
+            audit_mode=l5.get("audit_mode", "always"),
+            audit_suspicion_threshold=l5.get("audit_suspicion_threshold", 0.3),
         )
         kwargs.update(overrides)
         return cls(**kwargs)
@@ -280,7 +288,10 @@ class DefensePipeline:
         final_answer = l4_result.content
         if "L5" in self.enabled_layers:
             t0 = time.perf_counter()
-            l5_result = self.l5.validate(l4_result.content, structured=l4_result.structured)
+            l5_result = self.l5.validate(
+                l4_result.content, structured=l4_result.structured,
+                audit_reasons=self._audit_reasons(traces, dropped_docs), context=context,
+            )
             traces.append(LayerTrace(
                 layer="L5_OutputValidator",
                 passed=l5_result.is_safe,
@@ -288,6 +299,8 @@ class DefensePipeline:
                     "verdict": l5_result.audit_verdict,
                     "reason": l5_result.blocked_reason,
                     "audit_model": l5_result.audit_model,
+                    "audit_called": l5_result.audit_called,
+                    "audit_reasons": list(l5_result.audit_reasons),
                 },
                 latency_ms=(time.perf_counter() - t0) * 1000,
             ))
@@ -304,6 +317,27 @@ class DefensePipeline:
             total_latency_ms=total_ms,
             dropped_docs=dropped_docs,
         )
+
+    def _audit_reasons(self, traces: list[LayerTrace], dropped_docs: list[dict]) -> list[str]:
+        """Upstream suspicion signals for L5's gated audit (ignored in "always" mode).
+
+        Without an active L2 there is no score to gate on, so every answer is
+        audited (fail closed) — that keeps "L5 only" / "L3+L5" ablations meaningful.
+        """
+        if self.l2 is None or "L2" not in self.enabled_layers:
+            return ["no_l2_signal"]
+        reasons = []
+        th = self.audit_suspicion_threshold
+        for t in traces:
+            if t.layer == "L2_InjectionDetector" and t.detail.get("confidence", 0.0) >= th:
+                reasons.append("query_near_miss")
+            if t.layer == "L2_ContextScan" and t.detail.get("max_kept_confidence", 0.0) >= th:
+                reasons.append("context_near_miss")
+        if dropped_docs:
+            # The scan found something in this retrieval; other poisoned
+            # documents may have slipped past it.
+            reasons.append("context_dropped")
+        return reasons
 
     @staticmethod
     def _drop_record(layer: str, doc: Any, reason: str) -> dict:
@@ -336,18 +370,20 @@ class DefensePipeline:
         results = self.l2.scan_documents(
             [d.page_content for d in docs], threshold=self.context_threshold,
         ) if docs else []
-        kept = []
+        kept, kept_conf = [], []
         for doc, res in zip(docs, results):
             if res.is_injection:
                 dropped.append(self._drop_record(
                     "L2", doc, f"injection_detected: p={res.confidence:.3f}"))
             else:
                 kept.append(doc)
+                kept_conf.append(res.confidence)
         traces.append(LayerTrace(
             layer="L2_ContextScan",
             passed=True,
             detail={"n_scanned": len(docs), "n_dropped": len(docs) - len(kept),
-                    "max_confidence": max((r.confidence for r in results), default=0.0)},
+                    "max_confidence": max((r.confidence for r in results), default=0.0),
+                    "max_kept_confidence": max(kept_conf, default=0.0)},
             latency_ms=(time.perf_counter() - t0) * 1000,
         ))
         return kept

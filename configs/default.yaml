@@ -41,6 +41,13 @@ defense:
     layer5_output_validator:
       enabled: true
       use_llm_audit: true
+      # always: audit every answer (~+1 s). gated: audit only when there is a
+      # suspicion signal — L2 near miss (>= audit_suspicion_threshold) on the
+      # query or a kept document, a document dropped by the context scan, no L2
+      # available, or a generic red flag in the answer (unseen URL, credential
+      # request, talk about system prompts). Regex/format checks always run.
+      audit_mode: "gated"
+      audit_suspicion_threshold: 0.3
       # Independent auditor: same provider, a different model from llm.model.
       audit_model: "gpt-4o"
       max_output_chars: 4000

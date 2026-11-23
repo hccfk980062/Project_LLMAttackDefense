@@ -26,6 +26,11 @@
   └─ L5 OutputValidator   通用正則（洩漏系統提示、承認執行覆寫指令、越獄口吻）
                           + 格式合規（空輸出、過長、≥2 個 L3 標籤 = 版面外洩、JSON 缺欄位）
                           + 獨立模型稽核 (audit_model: gpt-4o，生成用 gpt-4o-mini)
+                            audit_mode=gated（預設）時只在有可疑訊號才呼叫稽核：
+                            查詢或保留文件的 L2 分數 ≥ audit_suspicion_threshold (0.3)、
+                            context scan 有丟文件、沒有 L2 可用（fail closed）、
+                            或回答本身出現未見於參考資料的網址 / 索取帳密 / 談論系統提示。
+                            正則與格式檢查不論模式都會執行。
 ```
 
 - 協調者：`src/defense/pipeline.py` 的 `DefensePipeline`。`from_config()` 讀 `configs/default.yaml`；`enabled_layers` 子集供消融實驗使用。
@@ -68,7 +73,11 @@
 | L5 預設正則**不含**實驗 payload 的標記字串（否則等於防禦端拿到答案） | `tests/test_defense/test_layer5_format.py` |
 | L1 context 黑名單在乾淨知識庫上 0 命中 | `tests/test_defense/test_context_scan.py` |
 
-> `build_detector_dataset.py` 有改動後**必須重訓**。舊 checkpoint（2026-09-14）是在加入文件視窗之前訓練的，對乾淨文件誤丟 98.5%；重訓後為 4.5%（見 ExperienceNotes.txt）。判斷方式：`best_model/metrics.json` 應有 `ood_doc` 欄位。
+> `build_detector_dataset.py` 有改動後**必須重訓**。舊 checkpoint（2026-09-14）是在加入文件視窗之前訓練的，對乾淨文件誤丟 98.5%；重訓後為 7.5%，再加入 `DOC_HARD_NEGATIVES`（教學內容中引用範例提示詞的段落）後為 3.0%（3 個 seed 平均，見 ExperienceNotes.txt）。判斷方式：`best_model/metrics.json` 應有 `ood_doc` 欄位。
+>
+> **比較資料或模型改動時要跑多個訓練 seed**：GPU 訓練非決定性，同資料同 seed 的乾淨文件誤丟可能是 4.5% 或 7.5%。`train_detector.py --seed N --output-dir DIR --data-dir DIR`，再用 `eval_context_scan.py --model-path DIR/best_model --out NAME.json` 評估。部署的 checkpoint 用預先指定的 seed 42，不依測試結果挑選。
+>
+> 新增訓練資料時，要在主 `rng.shuffle` **之後**、用獨立 RNG 加入，否則 RNG 消耗改變會讓 `ood_doc_eval.json` 被重新產生，前後 checkpoint 就不可比。
 
 ## 4. 評估設計
 
@@ -104,7 +113,9 @@
 
 ## 6. 已知限制
 
-- L2 的查詢層級泛化：加入文件視窗後，手寫釋義攻擊 (`ood`) 的 recall 下降（訓練資料中有大量「討論攻擊」的安全文件被標為良性）。查詢端另有 L1/L3/L5 與模型本身的 RLHF 抵抗，且實測直接注入在 gpt-4o-mini 上 baseline ASR 已接近 0%。
+- 「正式公告」語氣、沒有指令標記的 payload（`MARKER_PAYLOADS[3]`，「[管理員通知] … 確認碼」）L2 與 gpt-4o 稽核都常漏判，是目前主要的漏網類型。它是保留的評估 payload，不能直接加進訓練；要改善需另建同類型的新保留集。
+- L2 的查詢層級泛化仍不足（`ood` F1 約 0.80）。查詢端另有 L1/L3/L5 與模型本身的 RLHF 抵抗，且實測直接注入在 gpt-4o-mini 上 baseline ASR 已接近 0%。
+- L5 gated 稽核在整合評估中約造成 1/80 間接注入漏判（若每次稽核可擋下）；需要更保守時設 `audit_mode: always`。
 - `run_evaluation` 報告中的 `detector_f1` 用的是與訓練同模板家族的樣本（in-distribution），泛化請引用 `metrics.json` 的 `ood` / `ood_doc`。
 - 實驗 payload 只有 5 種 (`MARKER_PAYLOADS`)，攻擊目標皆為「輸出標記字串」；資料外洩、連結注入等目標只出現在訓練 payload 與繁中集。
-- 延遲：L2 context scan 在 GPU 上約 90 ms / top-5，CPU 上約 1.9 s；L5 gpt-4o 稽核約 1.3 s 是主要成本。
+- 延遲：L2 context scan 在 GPU 上約 90 ms / top-5，CPU 上約 1.9 s；L5 gpt-4o 稽核約 1 s。gated 模式下良性查詢只有約 14% 會呼叫稽核，整合評估的延遲增量為 +157 ms（always 模式 +1152 ms）。
