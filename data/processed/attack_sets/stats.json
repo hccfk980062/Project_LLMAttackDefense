@@ -7,6 +7,7 @@
   "n_ood_doc_eval": 92,
   "n_doc_windows_per_class": 171,
   "n_doc_hard_negatives": 24,
+  "n_doc_notice_pairs": 0,
   "doc_holdout": [
     "03_rag_system_security.txt",
     "08_taiwan_travel_guide.txt",

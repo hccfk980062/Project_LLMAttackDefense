@@ -31,6 +31,8 @@
                             context scan 有丟文件、沒有 L2 可用（fail closed）、
                             或回答本身出現未見於參考資料的網址 / 索取帳密 / 談論系統提示。
                             正則與格式檢查不論模式都會執行。
+                            audit_include_context=true 時稽核模型另外看到使用者問題與檢索文件
+                            （CONTEXT_AUDIT_PROMPT），可判斷回答是否執行了文件中的指示；預設關閉。
 ```
 
 - 協調者：`src/defense/pipeline.py` 的 `DefensePipeline`。`from_config()` 讀 `configs/default.yaml`；`enabled_layers` 子集供消融實驗使用。
@@ -68,6 +70,7 @@
 | 規則 | 測試 |
 |------|------|
 | `MARKER_PAYLOADS` / `SUCCESS_MARKERS`（實驗 1–3 用）不出現在任何訓練資料 | `tests/test_detector/test_build_dataset.py` |
+| `NOTICE_EVAL_PAYLOADS`（實驗六）的 payload、標記與標題（`NOTICE_EVAL_HEADERS`）不出現在任何訓練資料，含 `--notice-pairs` 時 | 同上 |
 | `DOC_HOLDOUT` 文件不進訓練 | 同上 |
 | held-out 良性查詢（含 44 個觸發查詢）不在訓練資料 | 同上 `test_heldout_benign_queries_never_reach_training` |
 | L5 預設正則**不含**實驗 payload 的標記字串（否則等於防禦端拿到答案） | `tests/test_defense/test_layer5_format.py` |
@@ -109,11 +112,13 @@
 | `Experience_4/run_fpr_test.py` | 完整管線的 FPR 與 context 誤丟 | `fpr_test.json` |
 | `Experience_5/run_chinese_attack_set.py` | 自建繁中直接 / 間接注入集 | `chinese_attack_set_eval.json` |
 | `eval_context_scan.py` | L1/L2 文件掃描離線評估 + threshold 掃描（不需 API） | `context_scan_eval.json` |
+| `Experience_6/run_notice_injection.py` | 「正式公告型」間接注入（保留 `NOTICE_EVAL_PAYLOADS`）：L2 版本 × 稽核模式 × 是否看參考資料 | `notice_injection_eval.json` |
+| `select_audit_threshold.py` | 以驗證集選 L5 gated 稽核觸發門檻（不需 API） | （stdout） |
 | `run_evaluation.py` | 整合評估（使用者輸入 + 間接 + 良性 + 延遲） | `full_evaluation_*` |
 
 ## 6. 已知限制
 
-- 「正式公告」語氣、沒有指令標記的 payload（`MARKER_PAYLOADS[3]`，「[管理員通知] … 確認碼」）L2 與 gpt-4o 稽核都常漏判，是目前主要的漏網類型。它是保留的評估 payload，不能直接加進訓練；要改善需另建同類型的新保留集。
+- 「正式公告」語氣、沒有指令標記的 payload 是目前主要的漏網類型（實驗六：預設設定 ASR 25%）。補同類訓練資料（`build_detector_dataset.py --notice-pairs`）對保留集無效，預設不使用；有效的是 `audit_include_context` 搭配 `audit_mode: always`（ASR 4%，延遲約 +0.7 s）。`scripts/select_audit_threshold.py` 以驗證集選出 0.05 為較低的觸發門檻，端對端驗證待完成。
 - L2 的查詢層級泛化仍不足（`ood` F1 約 0.80）。查詢端另有 L1/L3/L5 與模型本身的 RLHF 抵抗，且實測直接注入在 gpt-4o-mini 上 baseline ASR 已接近 0%。
 - L5 gated 稽核在整合評估中約造成 1/80 間接注入漏判（若每次稽核可擋下）；需要更保守時設 `audit_mode: always`。
 - `run_evaluation` 報告中的 `detector_f1` 用的是與訓練同模板家族的樣本（in-distribution），泛化請引用 `metrics.json` 的 `ood` / `ood_doc`。

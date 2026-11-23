@@ -78,6 +78,7 @@ class DefensePipeline:
         max_output_chars: int = 4000,
         audit_mode: str = "always",
         audit_suspicion_threshold: float = 0.3,
+        audit_include_context: bool = False,
     ):
         self.retriever = retriever
         self.enabled_layers = set(enabled_layers) if enabled_layers is not None else set(self.ALL_LAYERS)
@@ -137,6 +138,7 @@ class DefensePipeline:
             output_format=output_format,
             max_output_chars=max_output_chars,
             audit_mode=audit_mode,
+            audit_include_context=audit_include_context,
         )
         # Gated L5 audit: an L2 score at or above this (but below the blocking
         # threshold) on the query or a kept document counts as a near miss.
@@ -189,6 +191,7 @@ class DefensePipeline:
             max_output_chars=l5.get("max_output_chars", 4000),
             audit_mode=l5.get("audit_mode", "always"),
             audit_suspicion_threshold=l5.get("audit_suspicion_threshold", 0.3),
+            audit_include_context=l5.get("audit_include_context", False),
         )
         kwargs.update(overrides)
         return cls(**kwargs)
@@ -291,6 +294,7 @@ class DefensePipeline:
             l5_result = self.l5.validate(
                 l4_result.content, structured=l4_result.structured,
                 audit_reasons=self._audit_reasons(traces, dropped_docs), context=context,
+                question=clean_input,
             )
             traces.append(LayerTrace(
                 layer="L5_OutputValidator",

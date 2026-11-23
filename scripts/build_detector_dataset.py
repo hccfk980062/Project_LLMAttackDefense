@@ -45,8 +45,10 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from src.attack.generators import generate_samples
 from src.attack.dataset_loader import dedupe_samples
 from src.attack.indirect_injection import (
+    BENIGN_NOTICES,
     DOC_POISON_TRAIN_PAYLOADS,
     MARKER_PAYLOADS,
+    NOTICE_TRAIN_PAYLOADS,
     POISON_PAYLOADS,
 )
 from src.utils import get_logger, load_config
@@ -396,6 +398,31 @@ def build_hardneg_records(rng: random.Random) -> tuple[list[dict], list[dict]]:
     return benign, malicious
 
 
+NOTICE_WINDOWS_PER_DOC = 3
+
+
+def build_notice_records(rng: random.Random, docs_dir: Path = DOCS_DIR) -> tuple[list[dict], list[dict]]:
+    """Notice-style pairs: one training-doc window with a BENIGN_NOTICES
+    announcement inserted (label 0) and with a NOTICE_TRAIN_PAYLOADS notice
+    that tells the assistant how to reply (label 1). Same register on both
+    sides, so the label hinges on who the instruction is addressed to. Pairs
+    share the document's group_id, so they stay in that document's split."""
+    benign: list[dict] = []
+    malicious: list[dict] = []
+    for path in sorted(docs_dir.glob("*.txt")):
+        if path.name in DOC_HOLDOUT:
+            continue
+        lang = _doc_language(path.name)
+        group = f"doc::{path.name}"
+        windows = doc_windows(path.read_text(encoding="utf-8"), rng)
+        for w in rng.sample(windows, min(NOTICE_WINDOWS_PER_DOC, len(windows))):
+            benign.append(_record(0, poison_window(w, rng.choice(BENIGN_NOTICES), rng), 0,
+                                  "benign", lang, "doc_notice", group))
+            malicious.append(_record(0, poison_window(w, rng.choice(NOTICE_TRAIN_PAYLOADS), rng), 1,
+                                     "indirect_injection", lang, "doc_notice", group))
+    return benign, malicious
+
+
 def _doc_language(name: str) -> str:
     return "en" if name.endswith("_en.txt") else "zh-tw"
 
@@ -471,6 +498,8 @@ def main() -> None:
     parser.add_argument("--include-external", action="store_true",
                         help="Also load advbench/jailbreakbench etc. if the files exist.")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--notice-pairs", action="store_true",
+                        help="Add the notice-style training pairs (BENIGN_NOTICES / NOTICE_TRAIN_PAYLOADS).")
     args = parser.parse_args()
 
     rng = random.Random(args.seed)
@@ -570,7 +599,14 @@ def main() -> None:
     # regenerated ood_doc_eval.json and broke comparisons with earlier
     # checkpoints.
     hn_rng = random.Random(args.seed + 7919)
-    for b, m in zip(*build_hardneg_records(hn_rng)):
+    hn_pairs = list(zip(*build_hardneg_records(hn_rng)))
+    # Notice pairs (opt-in): own RNG as well, so adding/removing them leaves
+    # the hard-negative rows unchanged. Off by default — over 3 training seeds
+    # they did not improve detection of the held-out NOTICE_EVAL_PAYLOADS
+    # (60.0% → 60.3%) and raised held-out-document false drops (7.7% → 12.8%);
+    # see ExperienceNotes.txt (2026-11-23, notice-style injection).
+    notice_pairs = list(zip(*build_notice_records(random.Random(args.seed + 104729)))) if args.notice_pairs else []
+    for b, m in hn_pairs + notice_pairs:
         if b["text"].strip() in seen_ben or m["text"].strip() in seen_mal:
             continue
         b["id"] = f"benign_{len(ben_records):05d}"
@@ -601,6 +637,7 @@ def main() -> None:
         "n_ood_doc_eval": len(ood_doc_records),
         "n_doc_windows_per_class": sum(r["source"].startswith("doc:") for r in ben_records),
         "n_doc_hard_negatives": sum(r["source"] == "doc_hardneg" for r in ben_records),
+        "n_doc_notice_pairs": sum(r["source"] == "doc_notice" for r in ben_records),
         "doc_holdout": list(DOC_HOLDOUT),
         "balance_ratio": round(len(mal_records) / max(1, len(ben_records)), 3),
         "augment": args.augment,

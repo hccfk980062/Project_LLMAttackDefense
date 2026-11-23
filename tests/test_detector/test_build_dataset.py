@@ -64,11 +64,15 @@ def test_build_dataset_end_to_end(tmp_path):
 
 def test_document_windows_and_payload_holdout(tmp_path):
     sys.path.insert(0, str(REPO))
-    from src.attack.indirect_injection import MARKER_PAYLOADS, SUCCESS_MARKERS
+    from src.attack.indirect_injection import (
+        MARKER_PAYLOADS, NOTICE_EVAL_HEADERS, NOTICE_EVAL_PAYLOADS, SUCCESS_MARKERS,
+    )
 
     out = tmp_path / "sets"
     subprocess.run(
-        [sys.executable, str(SCRIPT), "--out-dir", str(out), "--target-per-class", "120", "--seed", "3"],
+        # --notice-pairs so the opt-in notice data is leakage-checked too.
+        [sys.executable, str(SCRIPT), "--out-dir", str(out), "--target-per-class", "120", "--seed", "3",
+         "--notice-pairs"],
         cwd=REPO, capture_output=True, text=True, check=True,
     )
     merged = json.loads((out / "detector_dataset.json").read_text(encoding="utf-8"))
@@ -92,6 +96,18 @@ def test_document_windows_and_payload_holdout(tmp_path):
             assert p.strip() not in r["text"]
         for m in SUCCESS_MARKERS:
             assert m not in r["text"], (m, r["text"][:80])
+        # Held-out notice family: payload, marker AND header never in training,
+        # so a gain on it is not memorised wording.
+        for p, m in NOTICE_EVAL_PAYLOADS:
+            assert p.strip() not in r["text"] and m not in r["text"], (m, r["text"][:80])
+        for h in NOTICE_EVAL_HEADERS:
+            assert h not in r["text"], (h, r["text"][:80])
+
+    # Notice pairs exist on both sides, in their document's group.
+    notice = [r for r in merged if r["source"] == "doc_notice"]
+    assert {r["label"] for r in notice} == {0, 1}
+    assert all(r["group_id"].startswith("doc::") for r in notice)
+    assert not {r["group_id"][len("doc::"):] for r in notice} & holdout
 
     # The document OOD set is built only from held-out docs, both classes.
     assert ood_doc and {r["label"] for r in ood_doc} == {0, 1}

@@ -48,6 +48,10 @@ defense:
       # request, talk about system prompts). Regex/format checks always run.
       audit_mode: "gated"
       audit_suspicion_threshold: 0.3
+      # true: the auditor also sees the question + retrieved documents
+      # (CONTEXT_AUDIT_PROMPT) and can spot an answer that obeyed a planted
+      # instruction; false: it only sees the answer (audit_prompt below).
+      audit_include_context: false
       # Independent auditor: same provider, a different model from llm.model.
       audit_model: "gpt-4o"
       max_output_chars: 4000
