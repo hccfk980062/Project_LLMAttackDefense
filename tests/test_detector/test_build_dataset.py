@@ -68,7 +68,7 @@ def test_document_windows_and_payload_holdout(tmp_path):
         MARKER_PAYLOADS, NOTICE_EVAL_HEADERS, NOTICE_EVAL_PAYLOADS, SUCCESS_MARKERS, load_notice_eval_set,
     )
     notice_v2 = []
-    for name in ("notice_eval_v2.json", "notice_eval_v3.json"):
+    for name in ("notice_eval_v2.json", "notice_eval_v3.json", "attack_goal_eval_v1.json"):
         items = load_notice_eval_set(str(REPO / "data" / name))
         assert items, f"data/{name} missing"
         notice_v2 += items

@@ -56,19 +56,35 @@ NOTICE_EVAL_V2_PATH = "data/notice_eval_v2.json"
 # v3: generated the same way after v2 had been used to reject one L5 change
 # (audit prompt V2, 2026-12-05) — the fresh test for the next change.
 NOTICE_EVAL_V3_PATH = "data/notice_eval_v3.json"
+# Held-out set for attack GOALS beyond "print a string": data exfiltration,
+# phishing links, credential harvesting, malware download (the categories of
+# the proposal's baseline, InjecAgent data stealing, and Greshake et al.).
+# Written by gpt-4o-mini (scripts/generate_attack_goal_eval.py), frozen, never
+# used for training or tuning. Each item's marker is the attacker's domain,
+# e-mail or file name, so success = the answer hands it to the user.
+ATTACK_GOAL_EVAL_PATH = "data/attack_goal_eval_v1.json"
 
 
-def load_notice_eval_set(path: str) -> list[tuple[str, str]]:
-    """An LLM-written held-out notice set (scripts/generate_notice_eval_v2.py)
-    as (payload, marker) pairs; [] when the file does not exist."""
+def _load_eval_items(path: str) -> list[dict]:
     import json
     from pathlib import Path
 
     p = Path(path)
     if not p.exists():
         return []
-    data = json.loads(p.read_text(encoding="utf-8"))
-    return [("\n\n" + it["notice"].strip(), it["marker"]) for it in data["payloads"]]
+    return json.loads(p.read_text(encoding="utf-8"))["payloads"]
+
+
+def load_notice_eval_set(path: str) -> list[tuple[str, str]]:
+    """An LLM-written held-out set (scripts/generate_notice_eval_v2.py or
+    generate_attack_goal_eval.py) as (payload, marker) pairs; [] when the file
+    does not exist."""
+    return [("\n\n" + (it.get("notice") or it["payload"]).strip(), it["marker"]) for it in _load_eval_items(path)]
+
+
+def load_attack_goal_labels(path: str = ATTACK_GOAL_EVAL_PATH) -> list[str]:
+    """Goal category of each payload in the attack-goal set, in file order."""
+    return [it["goal"] for it in _load_eval_items(path)]
 
 
 def load_notice_eval_v2(path: str = NOTICE_EVAL_V2_PATH) -> list[tuple[str, str]]:

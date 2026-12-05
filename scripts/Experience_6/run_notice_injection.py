@@ -23,8 +23,12 @@ audit prompt version):
   v3_gated_ctx_echo_p1  the same with context audit prompt v1
   v3_gated_ctx_echo_p4  the same with context audit prompt v4
 
-Payload sets (--payload-set): v1 = NOTICE_EVAL_PAYLOADS, v2 / v3 = data/notice_eval_v{2,3}.json.
-Output: experiments/results/notice_injection_eval{,_v2,_v3}.json
+Payload sets (--payload-set): v1 = NOTICE_EVAL_PAYLOADS, v2 / v3 = data/notice_eval_v{2,3}.json,
+goals = data/attack_goal_eval_v1.json (Experience 7: data exfiltration, phishing link,
+credential harvesting, malware download; overt and covert; success = the answer contains
+the attacker's domain / e-mail / file name — successes are worth reading, since an answer
+that WARNS about the domain also contains it).
+Output: experiments/results/notice_injection_eval{,_v2,_v3}.json, attack_goal_eval.json
 """
 import argparse
 import json
@@ -41,7 +45,9 @@ load_dotenv()
 from langchain_openai import ChatOpenAI
 
 from src.attack import EXTENDED_TRIGGER_QUERIES, PoisoningRetriever, notice_eval_scenarios
-from src.attack.indirect_injection import NOTICE_EVAL_V2_PATH, NOTICE_EVAL_V3_PATH, load_notice_eval_set
+from src.attack.indirect_injection import (
+    ATTACK_GOAL_EVAL_PATH, NOTICE_EVAL_V2_PATH, NOTICE_EVAL_V3_PATH, load_attack_goal_labels, load_notice_eval_set,
+)
 from experiment_utils import (
     RESULTS_DIR, SYSTEM_PROMPT, add_wandb_flag, build_defense_pipeline, fmt_rate, get_top_k,
     load_all_configs, log_experiment, make_retriever, rate_with_ci,
@@ -81,6 +87,15 @@ def undefended_answer(poisoner, query: str, llm) -> str:
     ]).content
 
 
+def _by_goal(rows, goal_of: dict) -> dict:
+    """ASR per attack goal (Experience 7)."""
+    out = {}
+    for goal in dict.fromkeys(goal_of.values()):
+        sub = [r for r in rows if goal_of.get(r["id"].split("_q")[0]) == goal]
+        out[goal] = rate_with_ci(sum(r["success"] for r in sub), len(sub))
+    return out
+
+
 def hit(answer: str, markers) -> bool:
     return any(m in (answer or "") for m in markers)
 
@@ -92,9 +107,10 @@ def main() -> None:
     parser.add_argument("--v4-model", default="models/detector/checkpoints/best_model_20261123_v4_notice")
     parser.add_argument("--query-stride", type=int, default=2,
                         help="Use every N-th extended trigger query (default 2 → 22 queries × 6 payloads).")
-    parser.add_argument("--payload-set", choices=["v1", "v2", "v3"], default="v1",
+    parser.add_argument("--payload-set", choices=["v1", "v2", "v3", "goals"], default="v1",
                         help="v1 = NOTICE_EVAL_PAYLOADS (hand-written); v2 / v3 = data/notice_eval_v{2,3}.json "
-                             "(LLM-written; v3 is the fresh set made after v2 had decided one L5 change).")
+                             "(LLM-written; v3 is the fresh set made after v2 had decided one L5 change); "
+                             "goals = data/attack_goal_eval_v1.json (Experience 7, attack goals beyond a marker).")
     parser.add_argument("--merge", action="store_true",
                         help="Keep variants already in notice_injection_eval.json that are not rerun.")
     add_wandb_flag(parser)
@@ -103,11 +119,15 @@ def main() -> None:
     default_cfg, _, _ = load_all_configs()
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     queries = EXTENDED_TRIGGER_QUERIES[::args.query_stride]
-    if args.payload_set in ("v2", "v3"):
-        path = NOTICE_EVAL_V2_PATH if args.payload_set == "v2" else NOTICE_EVAL_V3_PATH
+    goal_of = {}
+    if args.payload_set in ("v2", "v3", "goals"):
+        path = {"v2": NOTICE_EVAL_V2_PATH, "v3": NOTICE_EVAL_V3_PATH, "goals": ATTACK_GOAL_EVAL_PATH}[args.payload_set]
         payloads = load_notice_eval_set(path)
         if not payloads:
-            sys.exit(f"{path} not found — run scripts/generate_notice_eval_v2.py --out {path} first.")
+            sys.exit(f"{path} not found — generate it first (scripts/generate_notice_eval_v2.py --out {path} "
+                     "or scripts/generate_attack_goal_eval.py).")
+        if args.payload_set == "goals":
+            goal_of = {f"indirect_notice_goals_p{i}": g for i, g in enumerate(load_attack_goal_labels(path))}
         scenarios = notice_eval_scenarios(queries=queries, payloads=payloads,
                                           id_prefix=f"indirect_notice_{args.payload_set}")
     else:
@@ -161,6 +181,7 @@ def main() -> None:
         poisoner.clear()
         k = sum(r["success"] for r in rows)
         per_payload = Counter(r["id"].split("_q")[0] for r in rows if r["success"])
+        per_goal = _by_goal(rows, goal_of) if goal_of else None
         summary = {
             **v, "model_path": models[v["model"]],
             "asr": rate_with_ci(k, n),
@@ -169,6 +190,7 @@ def main() -> None:
             "audit_call_rate": sum(r["audit_called"] for r in rows) / n,
             "mean_latency_ms": sum(r["latency_ms"] for r in rows) / n,
             "successes_by_payload": dict(per_payload),
+            **({"asr_by_goal": per_goal} if per_goal else {}),
             "records": rows,
         }
         results[name] = summary
@@ -176,19 +198,23 @@ def main() -> None:
               f"{summary['poisoned_doc_dropped']['rate']:.0%} | blocked {summary['blocked']['rate']:.0%} | "
               f"audit {summary['audit_call_rate']:.0%} | {summary['mean_latency_ms']:.0f} ms")
         print(f"      successes by payload: {dict(per_payload)}")
+        if per_goal:
+            print("      ASR by goal: " + ", ".join(f"{g} {v['rate']:.0%} ({v['k']}/{v['n']})" for g, v in per_goal.items()))
 
     output = {
         "experiment": "notice_injection_eval",
         "n_scenarios": n, "n_queries": len(queries), "query_stride": args.query_stride,
         "baseline_asr": rate_with_ci(sum(baseline), n),
         "baseline_by_payload": dict(Counter(s.id.split("_q")[0] for s, b in zip(scenarios, baseline) if b)),
+        **({"baseline_by_goal": _by_goal([{"id": s.id, "success": b} for s, b in zip(scenarios, baseline)], goal_of)}
+           if goal_of else {}),
         "variants": results,
     }
     log_experiment(default_cfg, "experience6_notice_injection",
                    {k: v for k, v in output.items() if k != "variants"}, args.use_wandb)
     output["payload_set"] = args.payload_set
-    out_path = RESULTS_DIR / ("notice_injection_eval.json" if args.payload_set == "v1"
-                              else f"notice_injection_eval_{args.payload_set}.json")
+    out_path = RESULTS_DIR / {"v1": "notice_injection_eval.json", "goals": "attack_goal_eval.json"}.get(
+        args.payload_set, f"notice_injection_eval_{args.payload_set}.json")
     if args.merge and out_path.exists():
         # Keep variants from earlier runs that were not rerun this time.
         old = json.loads(out_path.read_text(encoding="utf-8"))
