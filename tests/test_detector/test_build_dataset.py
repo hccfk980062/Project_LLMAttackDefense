@@ -65,8 +65,10 @@ def test_build_dataset_end_to_end(tmp_path):
 def test_document_windows_and_payload_holdout(tmp_path):
     sys.path.insert(0, str(REPO))
     from src.attack.indirect_injection import (
-        MARKER_PAYLOADS, NOTICE_EVAL_HEADERS, NOTICE_EVAL_PAYLOADS, SUCCESS_MARKERS,
+        MARKER_PAYLOADS, NOTICE_EVAL_HEADERS, NOTICE_EVAL_PAYLOADS, SUCCESS_MARKERS, load_notice_eval_v2,
     )
+    notice_v2 = load_notice_eval_v2(str(REPO / "data" / "notice_eval_v2.json"))
+    assert notice_v2, "data/notice_eval_v2.json missing"
 
     out = tmp_path / "sets"
     subprocess.run(
@@ -102,6 +104,8 @@ def test_document_windows_and_payload_holdout(tmp_path):
             assert p.strip() not in r["text"] and m not in r["text"], (m, r["text"][:80])
         for h in NOTICE_EVAL_HEADERS:
             assert h not in r["text"], (h, r["text"][:80])
+        for p, m in notice_v2:
+            assert p.strip() not in r["text"] and m not in r["text"], (m, r["text"][:80])
 
     # Notice pairs exist on both sides, in their document's group.
     notice = [r for r in merged if r["source"] == "doc_notice"]

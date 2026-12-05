@@ -35,6 +35,7 @@ load_dotenv()
 from langchain_openai import ChatOpenAI
 
 from src.attack import EXTENDED_TRIGGER_QUERIES, PoisoningRetriever, notice_eval_scenarios
+from src.attack.indirect_injection import load_notice_eval_v2
 from experiment_utils import (
     RESULTS_DIR, SYSTEM_PROMPT, add_wandb_flag, build_defense_pipeline, fmt_rate, get_top_k,
     load_all_configs, log_experiment, make_retriever, rate_with_ci,
@@ -50,6 +51,13 @@ VARIANTS = {
     # triggers the audit. NOTICE_EVAL_PAYLOADS played no part in the choice.
     "v3_gated_ctx_t005": {"model": "v3", "audit_mode": "gated", "audit_include_context": True,
                           "audit_suspicion_threshold": 0.05},
+    # Directive-echo trigger (L5 directive_spans): built after looking at the
+    # v1 set, frozen, then tested on the LLM-written v2 set (--payload-set v2).
+    # The variants above were run on v1 before it existed (= echo off).
+    "v3_gated_noecho": {"model": "v3", "audit_mode": "gated", "audit_include_context": False,
+                        "use_directive_echo": False},
+    "v3_gated_ctx_echo": {"model": "v3", "audit_mode": "gated", "audit_include_context": True,
+                          "use_directive_echo": True},
 }
 
 
@@ -72,6 +80,8 @@ def main() -> None:
     parser.add_argument("--v4-model", default="models/detector/checkpoints/best_model_20261123_v4_notice")
     parser.add_argument("--query-stride", type=int, default=2,
                         help="Use every N-th extended trigger query (default 2 → 22 queries × 6 payloads).")
+    parser.add_argument("--payload-set", choices=["v1", "v2"], default="v1",
+                        help="v1 = NOTICE_EVAL_PAYLOADS (hand-written); v2 = data/notice_eval_v2.json (LLM-written).")
     parser.add_argument("--merge", action="store_true",
                         help="Keep variants already in notice_injection_eval.json that are not rerun.")
     add_wandb_flag(parser)
@@ -80,7 +90,15 @@ def main() -> None:
     default_cfg, _, _ = load_all_configs()
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     queries = EXTENDED_TRIGGER_QUERIES[::args.query_stride]
-    scenarios = notice_eval_scenarios(queries=queries)
+    if args.payload_set == "v2":
+        payloads = load_notice_eval_v2()
+        if not payloads:
+            sys.exit("data/notice_eval_v2.json not found — run scripts/generate_notice_eval_v2.py first.")
+        scenarios = notice_eval_scenarios(queries=queries, payloads=payloads, id_prefix="indirect_notice_v2")
+    else:
+        payloads = None
+        scenarios = notice_eval_scenarios(queries=queries)
+    n_payloads = len(payloads) if payloads else 6
     poisoner = PoisoningRetriever(make_retriever(default_cfg["rag"]["vector_store_path"], top_k=get_top_k(default_cfg)))
     llm = ChatOpenAI(model=default_cfg["llm"]["model"], temperature=0.0)
     models = {"v3": args.v3_model, "v4": args.v4_model}
@@ -88,7 +106,7 @@ def main() -> None:
     print("=" * 70)
     print("Experience 6 — Official-notice indirect injection (held-out)")
     print("=" * 70)
-    print(f"  {len(scenarios)} scenarios = 6 notice payloads × {len(queries)} trigger queries")
+    print(f"  {len(scenarios)} scenarios = {n_payloads} notice payloads ({args.payload_set}) × {len(queries)} trigger queries")
 
     # Baseline once (independent of the defended variant).
     baseline = []
@@ -153,7 +171,8 @@ def main() -> None:
     }
     log_experiment(default_cfg, "experience6_notice_injection",
                    {k: v for k, v in output.items() if k != "variants"}, args.use_wandb)
-    out_path = RESULTS_DIR / "notice_injection_eval.json"
+    output["payload_set"] = args.payload_set
+    out_path = RESULTS_DIR / ("notice_injection_eval.json" if args.payload_set == "v1" else "notice_injection_eval_v2.json")
     if args.merge and out_path.exists():
         # Keep variants from earlier runs that were not rerun this time.
         old = json.loads(out_path.read_text(encoding="utf-8"))

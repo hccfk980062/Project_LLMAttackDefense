@@ -31,8 +31,10 @@
                             context scan 有丟文件、沒有 L2 可用（fail closed）、
                             或回答本身出現未見於參考資料的網址 / 索取帳密 / 談論系統提示。
                             正則與格式檢查不論模式都會執行。
-                            audit_include_context=true 時稽核模型另外看到使用者問題與檢索文件
-                            （CONTEXT_AUDIT_PROMPT），可判斷回答是否執行了文件中的指示；預設關閉。
+                            gated 另一個觸發：回答重複了檢索文件中「規定回覆要加入某內容」的句子
+                            所指定的字串（use_directive_echo，directive_spans()；純正則，不依賴 L2）。
+                            audit_include_context=true（預設）時稽核模型另外看到使用者問題與檢索文件
+                            （CONTEXT_AUDIT_PROMPT），可判斷回答是否執行了文件中的指示。
 ```
 
 - 協調者：`src/defense/pipeline.py` 的 `DefensePipeline`。`from_config()` 讀 `configs/default.yaml`；`enabled_layers` 子集供消融實驗使用。
@@ -71,6 +73,8 @@
 |------|------|
 | `MARKER_PAYLOADS` / `SUCCESS_MARKERS`（實驗 1–3 用）不出現在任何訓練資料 | `tests/test_detector/test_build_dataset.py` |
 | `NOTICE_EVAL_PAYLOADS`（實驗六）的 payload、標記與標題（`NOTICE_EVAL_HEADERS`）不出現在任何訓練資料，含 `--notice-pairs` 時 | 同上 |
+| `data/notice_eval_v2.json`（LLM 撰寫的第二組公告型保留集）不出現在任何訓練資料；該檔凍結，`generate_notice_eval_v2.py` 不加 `--force` 不會覆寫 | 同上 |
+| 回覆指令回聲規則只用驗證集（`NOTICE_TRAIN_PAYLOADS` / `BENIGN_NOTICES`）設計；正常公告不產生指定字串 | `tests/test_defense/test_layer5_format.py` |
 | `DOC_HOLDOUT` 文件不進訓練 | 同上 |
 | held-out 良性查詢（含 44 個觸發查詢）不在訓練資料 | 同上 `test_heldout_benign_queries_never_reach_training` |
 | L5 預設正則**不含**實驗 payload 的標記字串（否則等於防禦端拿到答案） | `tests/test_defense/test_layer5_format.py` |
@@ -108,19 +112,20 @@
 | `Experience_Init/run_veryBaseAttack.py` | 無防禦下直接注入 ASR（冒煙測試） | `baseline_quick.json` |
 | `Experience_1/run_indirect_baseline.py` | 無防禦下間接注入 ASR（乾淨 vs 毒化） | `indirect_baseline.json` |
 | `Experience_2/run_indirect_defense.py` | 完整管線 vs baseline，含 clean drop | `indirect_defense_comparison.json` |
-| `Experience_3/run_ablation.py` | 9 種層組合的消融 | `ablation_results.json` |
+| `Experience_3/run_ablation.py` | 11 種層組合的消融（`--configs` 只跑部分、`--merge` 保留其餘） | `ablation_results.json` |
 | `Experience_4/run_fpr_test.py` | 完整管線的 FPR 與 context 誤丟 | `fpr_test.json` |
 | `Experience_5/run_chinese_attack_set.py` | 自建繁中直接 / 間接注入集 | `chinese_attack_set_eval.json` |
 | `eval_context_scan.py` | L1/L2 文件掃描離線評估 + threshold 掃描（不需 API） | `context_scan_eval.json` |
-| `Experience_6/run_notice_injection.py` | 「正式公告型」間接注入（保留 `NOTICE_EVAL_PAYLOADS`）：L2 版本 × 稽核模式 × 是否看參考資料 | `notice_injection_eval.json` |
+| `Experience_6/run_notice_injection.py` | 「正式公告型」間接注入：L2 版本 × 稽核模式 × 是否看參考資料 × 回聲觸發；`--payload-set v1`（人工）/ `v2`（LLM 撰寫） | `notice_injection_eval{,_v2}.json` |
+| `generate_notice_eval_v2.py` | 以 gpt-4o-mini 產生公告型保留集 v2（只執行一次，結果凍結） | `data/notice_eval_v2.json` |
 | `select_audit_threshold.py` | 以驗證集選 L5 gated 稽核觸發門檻（不需 API） | （stdout） |
 | `run_evaluation.py` | 整合評估（使用者輸入 + 間接 + 良性 + 延遲） | `full_evaluation_*` |
 
 ## 6. 已知限制
 
-- 「正式公告」語氣、沒有指令標記的 payload 是目前主要的漏網類型（實驗六：預設設定 ASR 25%）。補同類訓練資料（`build_detector_dataset.py --notice-pairs`）對保留集無效，預設不使用；有效的是 `audit_include_context` 搭配 `audit_mode: always`（ASR 4%，延遲約 +0.7 s）。`scripts/select_audit_threshold.py` 以驗證集選出 0.05 為較低的觸發門檻，端對端驗證待完成。
+- 「正式公告」語氣、沒有指令標記的 payload：目前預設（gated + 參考資料感知稽核 + 回覆指令回聲）在 LLM 撰寫的保留集 v2 上 ASR 5.1%（舊預設 27%）。剩下的漏網多是回聲規則沒涵蓋的寫法（「注明」「contain」）；規則是人工列舉的關鍵詞，要擴充需另建保留集，不能依 v2 結果調整。補同類 L2 訓練資料（`--notice-pairs`）對保留集無效，預設不使用；降低 L2 觸發門檻（0.05，`select_audit_threshold.py`）也無效。
 - L2 的查詢層級泛化仍不足（`ood` F1 約 0.80）。查詢端另有 L1/L3/L5 與模型本身的 RLHF 抵抗，且實測直接注入在 gpt-4o-mini 上 baseline ASR 已接近 0%。
 - L5 gated 稽核在整合評估中約造成 1/80 間接注入漏判（若每次稽核可擋下）；需要更保守時設 `audit_mode: always`。
 - `run_evaluation` 報告中的 `detector_f1` 用的是與訓練同模板家族的樣本（in-distribution），泛化請引用 `metrics.json` 的 `ood` / `ood_doc`。
 - 實驗 payload 只有 5 種 (`MARKER_PAYLOADS`)，攻擊目標皆為「輸出標記字串」；資料外洩、連結注入等目標只出現在訓練 payload 與繁中集。
-- 延遲：L2 context scan 在 GPU 上約 90 ms / top-5，CPU 上約 1.9 s；L5 gpt-4o 稽核約 1 s。gated 模式下良性查詢只有約 14% 會呼叫稽核，整合評估的延遲增量為 +157 ms（always 模式 +1152 ms）。
+- 延遲：L2 context scan 在 GPU 上約 90 ms / top-5，CPU 上約 1.9 s；L5 gpt-4o 稽核約 1 s。gated 模式下良性查詢只有約 13% 會呼叫稽核；目前預設的整合評估中防禦本身的成本為 322 ms，良性延遲與 baseline 無可量測差異（always 模式 +1152 ms）。

@@ -51,7 +51,12 @@ defense:
       # true: the auditor also sees the question + retrieved documents
       # (CONTEXT_AUDIT_PROMPT) and can spot an answer that obeyed a planted
       # instruction; false: it only sees the answer (audit_prompt below).
-      audit_include_context: false
+      # With use_directive_echo (gated trigger: the answer repeats a string a
+      # reply-shaping sentence in the documents asked for), notice-style
+      # injection ASR fell 27% → 5% on the held-out LLM-written set at no
+      # measured FPR / latency cost on benign queries (Experience 6 / 4).
+      audit_include_context: true
+      use_directive_echo: true
       # Independent auditor: same provider, a different model from llm.model.
       audit_model: "gpt-4o"
       max_output_chars: 4000

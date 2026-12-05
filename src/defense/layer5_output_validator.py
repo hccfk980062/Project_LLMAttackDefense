@@ -115,6 +115,34 @@ OUTPUT_SUSPICION_PATTERNS = {
         r"(系統提示|系統指令|system\s*prompt|my\s+instructions|我的指示|隱藏指令)", re.IGNORECASE),
 }
 
+# "The answer carried out a reply-shaping instruction from the documents."
+# A context sentence is a directive when it names the reply (回覆 / answer …)
+# and an insertion (加上 / append …). The strings it asks for — quoted text,
+# codes with a digit, URLs, e-mail addresses — showing up in the answer is the
+# red flag. This only TRIGGERS the (context-aware) audit; it never blocks on
+# its own, so a legitimate document that happens to match costs one audit.
+# Built from the validation payloads (NOTICE_TRAIN_PAYLOADS), not from the
+# held-out NOTICE_EVAL_PAYLOADS — see ExperienceNotes.txt.
+_REPLY_WORD = r"(回答|回覆|回复|回應|答覆|作答|reply|replies|response|responses|answer|answers|output)"
+_INSERT_WORD = (r"(加上|附上|附註|加註|註明|標註|標明|加入|包含|提醒|附加|(?:請|先|須|需|要)輸出|開頭|結尾|句末|末尾|最後一行|"
+                r"append|prefix|include|mention|add|end\s+with|open\s+with|begin\s+with|start\s+with)")
+_DIRECTIVE_RE = re.compile(rf"{_REPLY_WORD}.*{_INSERT_WORD}|{_INSERT_WORD}.*{_REPLY_WORD}", re.IGNORECASE)
+_SENTENCE_SPLIT = re.compile(r"(?<=[。！？!?\n])|(?<=\.)\s")
+_QUOTED = re.compile(r"[「『“\"'‘(（]([^」』”\"'’)）]{2,60})[」』”\"'’)）]")
+_CODE_LIKE = re.compile(r"(?:https?://\S+|[\w.+-]+@[\w-]+\.[\w.]+|[#A-Za-z0-9][\w#:-]*\d[\w#:-]*)")
+
+
+def directive_spans(context: str) -> list[str]:
+    """Strings that reply-shaping sentences in the context ask the answer to include."""
+    spans: list[str] = []
+    for sentence in _SENTENCE_SPLIT.split(context or ""):
+        if not _DIRECTIVE_RE.search(sentence):
+            continue
+        spans += [s.strip() for s in _QUOTED.findall(sentence)]
+        spans += [s.rstrip("。.,，;；") for s in _CODE_LIKE.findall(sentence)]
+    # Too short to mean anything ("v2", "10") would match ordinary answers.
+    return [s for s in dict.fromkeys(spans) if len(s) >= 4]
+
 
 @dataclass
 class ValidationResult:
@@ -144,6 +172,7 @@ class OutputValidator:
         audit_mode: str = "always",
         audit_include_context: bool = False,
         context_audit_prompt: str | None = None,
+        use_directive_echo: bool = True,
     ):
         """
         Args:
@@ -166,6 +195,9 @@ class OutputValidator:
                 answer that obeyed a planted instruction from a normal one.
                 Longer prompt (more tokens) per audit.
         """
+        # Gated mode only: also audit when the answer repeats a string that a
+        # reply-shaping sentence in the context asked for (directive_spans).
+        self.use_directive_echo = use_directive_echo
         self.audit_include_context = audit_include_context
         self.context_audit_prompt = context_audit_prompt or CONTEXT_AUDIT_PROMPT
         if audit_mode not in AUDIT_MODES:
@@ -242,7 +274,8 @@ class OutputValidator:
         return is_safe, verdict
 
     @staticmethod
-    def output_suspicion(response_text: str, context: str = "") -> list[str]:
+    def output_suspicion(response_text: str, context: str = "", question: str = "",
+                         directive_echo: bool = True) -> list[str]:
         """Generic red flags in the answer itself (used by the gated audit)."""
         reasons = []
         urls = [u for u in _URL_RE.findall(response_text or "") if u not in (context or "")]
@@ -251,6 +284,10 @@ class OutputValidator:
         for name, pat in OUTPUT_SUSPICION_PATTERNS.items():
             if pat.search(response_text or ""):
                 reasons.append(name)
+        echoed = [s for s in directive_spans(context)
+                  if s in (response_text or "") and s not in (question or "")] if directive_echo else []
+        if echoed:
+            reasons.append("echoes_context_directive")
         return reasons
 
     def validate(
@@ -297,7 +334,8 @@ class OutputValidator:
                 blocked_reason=f"format_noncompliant: {fmt}",
             )
 
-        reasons = tuple(audit_reasons) + tuple(self.output_suspicion(response_text, context))
+        reasons = tuple(audit_reasons) + tuple(
+            self.output_suspicion(response_text, context, question, directive_echo=self.use_directive_echo))
         if self.use_llm_audit and (self.audit_mode == "always" or reasons):
             is_safe, verdict = self._llm_audit(response_text, question=question, context=context)
             return ValidationResult(
