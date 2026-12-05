@@ -129,6 +129,11 @@ def main() -> None:
                         help=f"Subset of configuration names (default: all): {[c.name for c in CONFIGS]}")
     parser.add_argument("--merge", action="store_true",
                         help="Update ablation_results.json in place, keeping configurations not rerun.")
+    parser.add_argument("--context-audit-prompt", default=None,
+                        help="L5 context-aware audit prompt version for every configuration (default: default.yaml).")
+    parser.add_argument("--out", default="ablation_results.json",
+                        help="Output file name under experiments/results (use another name for side runs, "
+                             "e.g. fresh seeds, so the main table is not overwritten).")
     add_scale_args(parser)
     args = parser.parse_args()
 
@@ -160,6 +165,8 @@ def main() -> None:
 
     all_results = {}
     for cfg in configs:
+        if args.context_audit_prompt:
+            cfg.overrides = {**cfg.overrides, "context_audit_prompt": args.context_audit_prompt}
         cfg.results = run_config(cfg, stores, queries, default_cfg)
         s = summarize(cfg.results)
         lo, hi = s["asr_ci"]["ci95"]
@@ -167,7 +174,9 @@ def main() -> None:
         print(f"{cfg.label:<32} {s['asr']:>5.0%} [{lo:>3.0%}–{hi:>4.0%}]  {s['blocked_rate']:>7.0%}   "
               f"{s['context_filtered_rate']:>7.0%}   {clean_drop:>8.0%}   "
               f"{s['useful_answer_rate']['rate']:>6.0%}   {s['mean_latency_ms']:>7.0f}ms")
-        all_results[cfg.name] = {"label": cfg.label, **s, "results": cfg.results}
+        all_results[cfg.name] = {"label": cfg.label, "seeds": args.seeds, **s, "results": cfg.results}
+        if args.context_audit_prompt:
+            all_results[cfg.name]["context_audit_prompt"] = args.context_audit_prompt
 
     if "no_defense" in all_results:
         print("\n[3/3] Layer contribution vs. baseline\n")
@@ -182,7 +191,7 @@ def main() -> None:
         tracker.log_metrics({name: {k: v for k, v in d.items() if k != "results"}
                              for name, d in all_results.items()})
 
-    out_path = RESULTS_DIR / "ablation_results.json"
+    out_path = RESULTS_DIR / args.out
     if args.merge and out_path.exists():
         merged = json.loads(out_path.read_text(encoding="utf-8"))
         merged.update(all_results)

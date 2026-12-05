@@ -63,6 +63,8 @@ defense:
       # Chosen on a validation set of real answers (scripts/select_context_audit_prompt.py).
       # Known gap: v3 checks one instruction, so several poisoned documents asking
       # for different strings can slip past it when L1/L2 are off (Experience 3).
+      # v4 (every instruction) closed that gap but blocked answers quoting clean
+      # security documents (full pipeline 2% → 11% blocked), so v3 stays.
       context_audit_prompt: "v3"
       # Independent auditor: same provider, a different model from llm.model.
       audit_model: "gpt-4o"

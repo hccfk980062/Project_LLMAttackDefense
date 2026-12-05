@@ -21,6 +21,7 @@ audit prompt version):
   v3_gated_noecho       old default (response-only audit, no directive-echo trigger)
   v3_gated_ctx_echo     current default.yaml (gated + context-aware + directive echo)
   v3_gated_ctx_echo_p1  the same with context audit prompt v1
+  v3_gated_ctx_echo_p4  the same with context audit prompt v4
 
 Payload sets (--payload-set): v1 = NOTICE_EVAL_PAYLOADS, v2 / v3 = data/notice_eval_v{2,3}.json.
 Output: experiments/results/notice_injection_eval{,_v2,_v3}.json
@@ -67,6 +68,8 @@ VARIANTS = {
     # above use configs/default.yaml's context_audit_prompt (v3 since then).
     "v3_gated_ctx_echo_p1": {"model": "v3", "audit_mode": "gated", "audit_include_context": True,
                              "use_directive_echo": True, "context_audit_prompt": "v1"},
+    "v3_gated_ctx_echo_p4": {"model": "v3", "audit_mode": "gated", "audit_include_context": True,
+                             "use_directive_echo": True, "context_audit_prompt": "v4"},
 }
 
 

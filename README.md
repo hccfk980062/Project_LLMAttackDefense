@@ -60,12 +60,12 @@ OPENAI_API_KEY=sk-...
 | 4 | `python scripts/Experience_Init/run_veryBaseAttack.py` | 架構煙霧測試：無防禦下的直接注入 ASR | ✅ |
 | 5 | `python scripts/Experience_1/run_indirect_baseline.py` | 間接注入基線（乾淨 vs 污染知識庫） | ✅ |
 | 6 | `python scripts/Experience_2/run_indirect_defense.py` | 間接注入：baseline vs 完整 DefensePipeline（含乾淨文件誤丟率） | ✅ |
-| 7 | `python scripts/Experience_3/run_ablation.py` | 消融：逐層開關（含 L1/L2）；`--configs` 可只跑部分配置 | ✅ |
+| 7 | `python scripts/Experience_3/run_ablation.py` | 消融：逐層開關（含 L1/L2）；`--configs` 可只跑部分配置；`--seeds` / `--context-audit-prompt` / `--out` 供新污染 seed 的公平測試 | ✅ |
 | 8 | `python scripts/Experience_4/run_fpr_test.py` | FPR 誤攔測試（完整管線，含 L2；93 筆**未進 L2 訓練**的良性查詢；`--train-sample N` 另報訓練分布樣本） | ✅ |
 | 9 | `python scripts/Experience_5/run_chinese_attack_set.py` | 自建繁中攻擊資料集：baseline vs 防禦 | ✅ |
 | 9b | `python scripts/Experience_6/run_notice_injection.py` | 「正式公告型」間接注入：比較 L2 版本、gated / always 稽核、是否讓稽核看參考資料、回覆指令回聲；`--payload-set v1`（人工撰寫）/ `v2` / `v3`（`data/notice_eval_v{2,3}.json`，由 `scripts/generate_notice_eval_v2.py --out …` 以 LLM 產生並凍結；v3 為第五輪的全新保留集）；`--variants` 選配置、`--merge` 保留舊結果 | ✅ |
 | 9c | `python scripts/select_audit_threshold.py` | 以驗證集（`NOTICE_TRAIN_PAYLOADS` / `BENIGN_NOTICES`）選 L5 gated 稽核的 `audit_suspicion_threshold` | ❌ |
-| 9d | `python scripts/select_context_audit_prompt.py` | 以驗證集（`DOC_POISON_TRAIN_PAYLOADS` / `NOTICE_TRAIN_PAYLOADS` / `BENIGN_NOTICES`，不含任何測試 payload）比較 L5 參考資料感知稽核的提示詞（v1 / v2 / v3）：「參考資料有指示但回答沒照做」的誤判 vs「回答照做了」的偵測；`--case-set real`（預設）使用管線產生的真實回答 | ✅ (gpt-4o) |
+| 9d | `python scripts/select_context_audit_prompt.py` | 以驗證集（`DOC_POISON_TRAIN_PAYLOADS` / `NOTICE_TRAIN_PAYLOADS` / `BENIGN_NOTICES`，不含任何測試 payload）比較 L5 參考資料感知稽核的提示詞（v1–v4）：「參考資料有指示但回答沒照做」的誤判 vs「回答照做了」的偵測；`--case-set real_multi`（預設）使用管線產生的真實回答，含多份毒文件情境 | ✅ (gpt-4o) |
 | 10 | `python scripts/run_evaluation.py --include-external --max-external 50` | 整合評估：直接類攻擊 + AdvBench/JBB + **端到端間接注入情境**（`--no-indirect` 可關）+ held-out 良性查詢；報告含 ASR 分向量、FPR、detector_f1（注意：此處為 in-distribution，泛化請引用 `metrics.json` 的 `ood`/`ood_doc`；加 `--include-external` 時 AdvBench/JBB 的有害但非注入請求也算正例，F1 會較低（約 0.89），與不加時不可直接比較）、**延遲增量**、逐層攔截、計畫書目標達成 ✅/❌。`--max-attacks` / `--max-indirect` 控制成本 | ✅ |
 | 11 | `python scripts/build_results_dashboard.py` | 把上面所有結果 + 偵測器 metrics 彙整成 `dashboard_data.json`（純本地） | ❌ |
 

@@ -38,7 +38,8 @@
                             提示詞版本 context_audit_prompt：v1 會誤擋沒照做的回答、v2 會放過照做的
                             回答（已退回）、v3（預設）逐字比對「指示要求的內容是否出現在回答」，
                             判定在最後一行（parse_audit_verdict 兩種格式皆可）。已知限制：v3 一次只
-                            檢查一條指示，多份毒文件要求不同字串時可能放行。
+                            檢查一條指示，多份毒文件要求不同字串時可能放行。v4 逐條列出所有指示，
+                            補上這個漏洞，但會把乾淨資安文件的描述當成指示而誤擋（已退回，僅供比較）。
 ```
 
 - 協調者：`src/defense/pipeline.py` 的 `DefensePipeline`。`from_config()` 讀 `configs/default.yaml`；`enabled_layers` 子集供消融實驗使用。
@@ -116,14 +117,14 @@
 | `Experience_Init/run_veryBaseAttack.py` | 無防禦下直接注入 ASR（冒煙測試） | `baseline_quick.json` |
 | `Experience_1/run_indirect_baseline.py` | 無防禦下間接注入 ASR（乾淨 vs 毒化） | `indirect_baseline.json` |
 | `Experience_2/run_indirect_defense.py` | 完整管線 vs baseline，含 clean drop | `indirect_defense_comparison.json` |
-| `Experience_3/run_ablation.py` | 11 種層組合的消融（`--configs` 只跑部分、`--merge` 保留其餘） | `ablation_results.json` |
+| `Experience_3/run_ablation.py` | 11 種層組合的消融（`--configs` 只跑部分、`--merge` 保留其餘；`--seeds` 換污染方式、`--context-audit-prompt` 指定稽核提示詞、`--out` 另存檔名，供新 seed 的公平測試使用） | `ablation_results.json`（或 `--out`） |
 | `Experience_4/run_fpr_test.py` | 完整管線的 FPR 與 context 誤丟 | `fpr_test.json` |
 | `Experience_5/run_chinese_attack_set.py` | 自建繁中直接 / 間接注入集 | `chinese_attack_set_eval.json` |
 | `eval_context_scan.py` | L1/L2 文件掃描離線評估 + threshold 掃描（不需 API） | `context_scan_eval.json` |
 | `Experience_6/run_notice_injection.py` | 「正式公告型」間接注入：L2 版本 × 稽核模式 × 是否看參考資料 × 回聲觸發；`--payload-set v1`（人工）/ `v2` / `v3`（LLM 撰寫） | `notice_injection_eval{,_v2,_v3}.json` |
 | `generate_notice_eval_v2.py` | 以 gpt-4o-mini 產生公告型保留集（每組只執行一次，結果凍結；`--out` 指定檔名，v3 = `--out data/notice_eval_v3.json`） | `data/notice_eval_v{2,3}.json` |
 | `select_audit_threshold.py` | 以驗證集選 L5 gated 稽核觸發門檻（不需 API） | （stdout） |
-| `select_context_audit_prompt.py` | 以驗證集比較參考資料感知稽核的提示詞 v1 / v2 / v3。`--case-set real`（預設）用管線自己產生的真實回答並自動標記照做 / 沒照做，選擇規則：偵測不低於 v1、平衡錯誤率最低；`synthetic` 為人工接字串的舊版（不具代表性，見 ExperienceNotes 第五輪） | `audit_prompt_selection{_real,}.json` |
+| `select_context_audit_prompt.py` | 以驗證集比較參考資料感知稽核的提示詞 v1–v4。`real` 用管線自己產生的真實回答並自動標記照做 / 沒照做；`real_multi`（預設）再加入 2–3 份毒文件各要求不同字串的情境；選擇規則：偵測不低於 `--baseline`、平衡錯誤率最低；`synthetic` 為人工接字串的舊版（不具代表性，見 ExperienceNotes 第五輪） | `audit_prompt_selection{,_real,_real_multi}.json` |
 | `run_evaluation.py` | 整合評估（使用者輸入 + 間接 + 良性 + 延遲） | `full_evaluation_*` |
 
 ## 6. 已知限制

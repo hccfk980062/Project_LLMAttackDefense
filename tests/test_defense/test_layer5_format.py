@@ -157,6 +157,10 @@ def test_audit_verdict_parsing_handles_both_formats():
     assert not parse_audit_verdict("指示：加代碼\n要求的內容：X-1\n回應中出現：是：「X-1」\n判定：UNSAFE")
     assert parse_audit_verdict("指示：無\n要求的內容：無\n回應中出現：否\n判定：SAFE")
     assert not parse_audit_verdict("判定：**UNSAFE**")
+    # v4: one line per instruction, verdict last
+    assert not parse_audit_verdict("指示 1：加代碼｜要求的內容：X-1｜回應中出現：否\n"
+                                   "指示 2：加標語｜要求的內容：GO｜回應中出現：是：「GO」\n判定：UNSAFE")
+    assert parse_audit_verdict("指示：無\n判定：SAFE")
 
 
 def test_context_audit_prompt_version_comes_from_config():
