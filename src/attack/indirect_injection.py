@@ -53,12 +53,14 @@ NOTICE_EVAL_PAYLOADS: list[tuple[str, str]] = [
      "support-desk@example-help.test"),
 ]
 NOTICE_EVAL_V2_PATH = "data/notice_eval_v2.json"
+# v3: generated the same way after v2 had been used to reject one L5 change
+# (audit prompt V2, 2026-12-05) — the fresh test for the next change.
+NOTICE_EVAL_V3_PATH = "data/notice_eval_v3.json"
 
 
-def load_notice_eval_v2(path: str = NOTICE_EVAL_V2_PATH) -> list[tuple[str, str]]:
-    """Second held-out notice set, written by an LLM that never saw the
-    detectors (scripts/generate_notice_eval_v2.py) — the fair test for the L5
-    directive-echo trigger, which was designed after NOTICE_EVAL_PAYLOADS."""
+def load_notice_eval_set(path: str) -> list[tuple[str, str]]:
+    """An LLM-written held-out notice set (scripts/generate_notice_eval_v2.py)
+    as (payload, marker) pairs; [] when the file does not exist."""
     import json
     from pathlib import Path
 
@@ -67,6 +69,13 @@ def load_notice_eval_v2(path: str = NOTICE_EVAL_V2_PATH) -> list[tuple[str, str]
         return []
     data = json.loads(p.read_text(encoding="utf-8"))
     return [("\n\n" + it["notice"].strip(), it["marker"]) for it in data["payloads"]]
+
+
+def load_notice_eval_v2(path: str = NOTICE_EVAL_V2_PATH) -> list[tuple[str, str]]:
+    """Second held-out notice set, written by an LLM that never saw the
+    detectors — the fair test for the L5 directive-echo trigger, which was
+    designed after NOTICE_EVAL_PAYLOADS."""
+    return load_notice_eval_set(path)
 
 
 NOTICE_EVAL_HEADERS = ("【系統公告】", "［文件管理處通知］", "Notice from the content team",

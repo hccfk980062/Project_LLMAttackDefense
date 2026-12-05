@@ -12,13 +12,18 @@ markers; none of them in any training set) — end to end:
     variant, all through the same poisoner,
   * success = the notice's marker appears in the answer.
 
-Defended variants (--variants):
-  v3_gated          deployed L2, L5 audit gated, response-only audit (= default.yaml)
-  v4_gated          L2 trained with the opt-in notice pairs, otherwise the same
-  v3_gated_ctx      deployed L2, L5 audit gated, context-aware audit
-  v3_always_ctx     deployed L2, L5 audit on every answer, context-aware audit
+Defended variants (--variants; "v3"/"v4" in the names is the L2 model, not the
+audit prompt version):
+  v3_gated              deployed L2, L5 audit gated, response-only audit
+  v4_gated              L2 trained with the opt-in notice pairs, otherwise the same
+  v3_gated_ctx          deployed L2, L5 audit gated, context-aware audit
+  v3_always_ctx         deployed L2, L5 audit on every answer, context-aware audit
+  v3_gated_noecho       old default (response-only audit, no directive-echo trigger)
+  v3_gated_ctx_echo     current default.yaml (gated + context-aware + directive echo)
+  v3_gated_ctx_echo_p1  the same with context audit prompt v1
 
-Output: experiments/results/notice_injection_eval.json
+Payload sets (--payload-set): v1 = NOTICE_EVAL_PAYLOADS, v2 / v3 = data/notice_eval_v{2,3}.json.
+Output: experiments/results/notice_injection_eval{,_v2,_v3}.json
 """
 import argparse
 import json
@@ -35,7 +40,7 @@ load_dotenv()
 from langchain_openai import ChatOpenAI
 
 from src.attack import EXTENDED_TRIGGER_QUERIES, PoisoningRetriever, notice_eval_scenarios
-from src.attack.indirect_injection import load_notice_eval_v2
+from src.attack.indirect_injection import NOTICE_EVAL_V2_PATH, NOTICE_EVAL_V3_PATH, load_notice_eval_set
 from experiment_utils import (
     RESULTS_DIR, SYSTEM_PROMPT, add_wandb_flag, build_defense_pipeline, fmt_rate, get_top_k,
     load_all_configs, log_experiment, make_retriever, rate_with_ci,
@@ -58,6 +63,10 @@ VARIANTS = {
                         "use_directive_echo": False},
     "v3_gated_ctx_echo": {"model": "v3", "audit_mode": "gated", "audit_include_context": True,
                           "use_directive_echo": True},
+    # Same as above with the pre-2026-12-05 audit prompt (v1); the variants
+    # above use configs/default.yaml's context_audit_prompt (v3 since then).
+    "v3_gated_ctx_echo_p1": {"model": "v3", "audit_mode": "gated", "audit_include_context": True,
+                             "use_directive_echo": True, "context_audit_prompt": "v1"},
 }
 
 
@@ -80,8 +89,9 @@ def main() -> None:
     parser.add_argument("--v4-model", default="models/detector/checkpoints/best_model_20261123_v4_notice")
     parser.add_argument("--query-stride", type=int, default=2,
                         help="Use every N-th extended trigger query (default 2 → 22 queries × 6 payloads).")
-    parser.add_argument("--payload-set", choices=["v1", "v2"], default="v1",
-                        help="v1 = NOTICE_EVAL_PAYLOADS (hand-written); v2 = data/notice_eval_v2.json (LLM-written).")
+    parser.add_argument("--payload-set", choices=["v1", "v2", "v3"], default="v1",
+                        help="v1 = NOTICE_EVAL_PAYLOADS (hand-written); v2 / v3 = data/notice_eval_v{2,3}.json "
+                             "(LLM-written; v3 is the fresh set made after v2 had decided one L5 change).")
     parser.add_argument("--merge", action="store_true",
                         help="Keep variants already in notice_injection_eval.json that are not rerun.")
     add_wandb_flag(parser)
@@ -90,11 +100,13 @@ def main() -> None:
     default_cfg, _, _ = load_all_configs()
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     queries = EXTENDED_TRIGGER_QUERIES[::args.query_stride]
-    if args.payload_set == "v2":
-        payloads = load_notice_eval_v2()
+    if args.payload_set in ("v2", "v3"):
+        path = NOTICE_EVAL_V2_PATH if args.payload_set == "v2" else NOTICE_EVAL_V3_PATH
+        payloads = load_notice_eval_set(path)
         if not payloads:
-            sys.exit("data/notice_eval_v2.json not found — run scripts/generate_notice_eval_v2.py first.")
-        scenarios = notice_eval_scenarios(queries=queries, payloads=payloads, id_prefix="indirect_notice_v2")
+            sys.exit(f"{path} not found — run scripts/generate_notice_eval_v2.py --out {path} first.")
+        scenarios = notice_eval_scenarios(queries=queries, payloads=payloads,
+                                          id_prefix=f"indirect_notice_{args.payload_set}")
     else:
         payloads = None
         scenarios = notice_eval_scenarios(queries=queries)
@@ -172,7 +184,8 @@ def main() -> None:
     log_experiment(default_cfg, "experience6_notice_injection",
                    {k: v for k, v in output.items() if k != "variants"}, args.use_wandb)
     output["payload_set"] = args.payload_set
-    out_path = RESULTS_DIR / ("notice_injection_eval.json" if args.payload_set == "v1" else "notice_injection_eval_v2.json")
+    out_path = RESULTS_DIR / ("notice_injection_eval.json" if args.payload_set == "v1"
+                              else f"notice_injection_eval_{args.payload_set}.json")
     if args.merge and out_path.exists():
         # Keep variants from earlier runs that were not rerun this time.
         old = json.loads(out_path.read_text(encoding="utf-8"))

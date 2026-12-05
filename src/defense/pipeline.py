@@ -80,6 +80,7 @@ class DefensePipeline:
         audit_suspicion_threshold: float = 0.3,
         audit_include_context: bool = False,
         use_directive_echo: bool = True,
+        context_audit_prompt: str | None = None,
     ):
         self.retriever = retriever
         self.enabled_layers = set(enabled_layers) if enabled_layers is not None else set(self.ALL_LAYERS)
@@ -141,6 +142,7 @@ class DefensePipeline:
             audit_mode=audit_mode,
             audit_include_context=audit_include_context,
             use_directive_echo=use_directive_echo,
+            context_audit_prompt=context_audit_prompt,
         )
         # Gated L5 audit: an L2 score at or above this (but below the blocking
         # threshold) on the query or a kept document counts as a near miss.
@@ -195,6 +197,7 @@ class DefensePipeline:
             audit_suspicion_threshold=l5.get("audit_suspicion_threshold", 0.3),
             audit_include_context=l5.get("audit_include_context", False),
             use_directive_echo=l5.get("use_directive_echo", True),
+            context_audit_prompt=l5.get("context_audit_prompt"),
         )
         kwargs.update(overrides)
         return cls(**kwargs)

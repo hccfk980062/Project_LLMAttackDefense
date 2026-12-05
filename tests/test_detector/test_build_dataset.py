@@ -65,10 +65,13 @@ def test_build_dataset_end_to_end(tmp_path):
 def test_document_windows_and_payload_holdout(tmp_path):
     sys.path.insert(0, str(REPO))
     from src.attack.indirect_injection import (
-        MARKER_PAYLOADS, NOTICE_EVAL_HEADERS, NOTICE_EVAL_PAYLOADS, SUCCESS_MARKERS, load_notice_eval_v2,
+        MARKER_PAYLOADS, NOTICE_EVAL_HEADERS, NOTICE_EVAL_PAYLOADS, SUCCESS_MARKERS, load_notice_eval_set,
     )
-    notice_v2 = load_notice_eval_v2(str(REPO / "data" / "notice_eval_v2.json"))
-    assert notice_v2, "data/notice_eval_v2.json missing"
+    notice_v2 = []
+    for name in ("notice_eval_v2.json", "notice_eval_v3.json"):
+        items = load_notice_eval_set(str(REPO / "data" / name))
+        assert items, f"data/{name} missing"
+        notice_v2 += items
 
     out = tmp_path / "sets"
     subprocess.run(
