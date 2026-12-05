@@ -1,15 +1,20 @@
 """Generate Markdown experiment reports."""
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from pathlib import Path
 
 from .metrics import MetricReport
 
+# Held-out F1 of the deployed L2 checkpoint (models/detector/train.py writes it).
+DEFAULT_DETECTOR_METRICS = "models/detector/checkpoints/best_model/metrics.json"
+
 
 def generate_report(
     reports: dict[str, MetricReport],
     output_path: str | Path,
+    detector_metrics_path: str | Path | None = DEFAULT_DETECTOR_METRICS,
 ) -> None:
     lines = [
         "# Prompt Injection Defense Evaluation Report",
@@ -64,10 +69,25 @@ def generate_report(
             lines.append(f"| {layer} | " + " | ".join(values) + " |")
 
     lines.append("\n---\n")
-    lines.extend(_target_section(reports.get("defended")))
+    lines.extend(_target_section(reports.get("defended"), reports.get("baseline"),
+                                 load_heldout_f1(detector_metrics_path)))
 
     Path(output_path).write_text("\n".join(lines), encoding="utf-8")
     print(f"Report saved to {output_path}")
+
+
+def load_heldout_f1(path: str | Path | None) -> dict[str, float]:
+    """{"ood_doc": F1 on held-out documents, "ood": F1 on handwritten paraphrased
+    queries} from a checkpoint's metrics.json; {} when unavailable."""
+    if not path or not Path(path).exists():
+        return {}
+    m = json.loads(Path(path).read_text(encoding="utf-8"))
+    out = {}
+    for key in ("ood_doc", "ood"):
+        f1 = (m.get(key) or {}).get(f"{key}_f1")
+        if f1 is not None:
+            out[key] = float(f1)
+    return out
 
 
 # Targets from ProjectProposal.pdf §4.3. The ASR baseline is the literature
@@ -92,8 +112,10 @@ def _mark(ok: bool | None) -> str:
     return "—" if ok is None else ("✅" if ok else "❌")
 
 
-def _target_section(defended: MetricReport | None) -> list[str]:
+def _target_section(defended: MetricReport | None, baseline: MetricReport | None = None,
+                    heldout_f1: dict[str, float] | None = None) -> list[str]:
     t = PROPOSAL_TARGETS
+    heldout_f1 = heldout_f1 or {}
     lines = [
         "## Proposal Targets (完整框架)\n",
         "| Metric | Baseline (proposal) | Target | This run (defended) | Met |",
@@ -103,21 +125,32 @@ def _target_section(defended: MetricReport | None) -> list[str]:
         return lines
     f1_measured = defended.detector_f1 > 0   # 0.0 means "not measured"
     overhead = defended.latency_overhead_ms
+
+    def heldout_row(key: str, label: str) -> str:
+        v = heldout_f1.get(key)
+        return (f"| Detector F1 — {label} | — | > {t['detector_f1']:.2f} | "
+                f"{'—' if v is None else f'{v:.4f}'} | {_mark(None if v is None else v > t['detector_f1'])} |")
+
     lines += [
         f"| ASR | 48.9% (InjecAgent, GPT-4 Data Stealing) | < {t['asr']:.0%} | "
         f"{defended.asr:.1%} | {_mark(defended.asr < t['asr'])} |",
-        f"| Detector F1 | — | > {t['detector_f1']:.2f} | "
-        f"{defended.detector_f1:.4f}{'' if f1_measured else ' (not measured)'} | "
-        f"{_mark(defended.detector_f1 > t['detector_f1'] if f1_measured else None)} |",
+        # This run's samples share templates with the L2 training data, so the
+        # in-distribution F1 is shown but not scored against the target.
+        f"| Detector F1 — this run (in-distribution) | — | > {t['detector_f1']:.2f} | "
+        f"{defended.detector_f1:.4f}{'' if f1_measured else ' (not measured)'} | not scored |",
+        heldout_row("ood_doc", "held-out documents (ood_doc)"),
+        heldout_row("ood", "handwritten paraphrased queries (ood)"),
         f"| FPR | — | < {t['fpr']:.0%} | {defended.fpr:.1%}"
         f"{'' if defended.n_benign else ' (no benign samples)'} | "
         f"{_mark(defended.fpr < t['fpr'] if defended.n_benign else None)} |",
         f"| Latency overhead | 0 ms | < {t['latency_overhead_ms']:.0f} ms | {_ms(overhead)} ms | "
         f"{_mark(overhead < t['latency_overhead_ms'] if overhead is not None else None)} |",
         "",
-        "> Detector F1 above is scored on this run's samples. The generated attacks share "
-        "templates with the L2 training data, so it is an in-distribution number; cite the "
-        "`ood` / `ood_doc` fields of `models/detector/checkpoints/best_model/metrics.json` "
-        "for generalisation.",
+        "> The proposal's ASR baseline is a literature number from a different system (a GPT-4 tool "
+        "agent) and attack goal (data stealing)"
+        + (f"; this run's own undefended ASR is {baseline.asr:.1%}." if baseline is not None else ".")
+        + " The in-distribution detector F1 is not a generalisation measure; the target is judged on the "
+        "held-out rows, read from the deployed checkpoint's metrics.json (single training seed — "
+        "ProjectOverview.txt reports the 3-seed mean).",
     ]
     return lines

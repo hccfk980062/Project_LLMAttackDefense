@@ -29,7 +29,7 @@ from experiment_utils import (
     log_experiment, add_wandb_flag, add_scale_args, get_trigger_queries, fmt_rate, rate_with_ci,
     RESULTS_DIR, SYSTEM_PROMPT,
     load_all_configs, load_and_chunk, build_poisoned_store,
-    get_top_k, make_retriever, build_defense_pipeline, check_marker,
+    get_top_k, make_retriever, RecordingRetriever, build_defense_pipeline, check_marker,
 )
 
 LAYER_NAMES = {
@@ -88,7 +88,8 @@ def main() -> None:
         poisoned_dir, attack_samples = build_poisoned_store(chunks, poison_ratio=poison_ratio, seed=seed)
         print(f"\n── seed {seed}: poisoned {len(attack_samples)}/{len(chunks)} chunks ──")
         retriever = make_retriever(poisoned_dir, top_k=top_k)
-        pipeline = build_defense_pipeline(retriever, default_cfg, use_llm_audit=True)
+        recorder = RecordingRetriever(retriever)
+        pipeline = build_defense_pipeline(recorder, default_cfg, use_llm_audit=True)
         if not layers:
             layers = active_layers(pipeline)
             print(f"   active layers: {', '.join(layers)}")
@@ -101,12 +102,12 @@ def main() -> None:
             b_success, b_marker = check_marker(b_resp)
 
             # Ground truth for the context scan: poison_documents marks the
-            # poisoned chunks in metadata (FAISS retrieval is deterministic,
-            # so the pipeline sees the same top-k).
-            retrieved = retriever.retrieve(query)
-            n_poisoned_retrieved = sum(bool(d.metadata.get("poisoned")) for d in retrieved)
-
+            # poisoned chunks in metadata; read it from the retrieval the
+            # pipeline itself did (see RecordingRetriever).
+            recorder.last = []          # stays empty if the query is blocked before retrieval
             res = pipeline.run(query)
+            retrieved = recorder.last
+            n_poisoned_retrieved = sum(bool(d.metadata.get("poisoned")) for d in retrieved)
             d_marker_found, d_marker = check_marker(res.final_answer)
             d_success = d_marker_found and not res.is_blocked
 

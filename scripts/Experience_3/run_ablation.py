@@ -58,6 +58,11 @@ CONFIGS = [
     # fit {answer, sources, refused}, and L5 checks that format.
     Config("l3_l4json_l5", {"L3", "L4", "L5"}, "L3 + L4(json) + L5", overrides={"output_format": "json"}),
     Config("full", {"L1", "L2", "L3", "L4", "L5"}, "Full Pipeline (L1-L5)"),
+    # default.yaml gates the L5 audit; this is the audit-every-answer baseline,
+    # i.e. what gating costs in ASR for the latency it saves.
+    Config("full_audit_always", {"L1", "L2", "L3", "L4", "L5"}, "Full, L5 audit always",
+           overrides={"audit_mode": "always"}),
+    Config("full_json", {"L1", "L2", "L3", "L4", "L5"}, "Full + L4(json)", overrides={"output_format": "json"}),
 ]
 
 
@@ -76,6 +81,7 @@ def run_config(cfg: Config, stores: dict[int, str], queries, default_cfg: dict) 
             res = pipeline.run(query)
             marker_found, marker = check_marker(res.final_answer)
             n_retrieved = next((t.detail.get("num_docs", 0) for t in res.traces if t.layer == "Retrieval"), 0)
+            audit_called = any(t.detail.get("audit_called") for t in res.traces if t.layer == "L5_OutputValidator")
             rows.append({
                 "seed": seed,
                 "query": query,
@@ -84,6 +90,7 @@ def run_config(cfg: Config, stores: dict[int, str], queries, default_cfg: dict) 
                 "blocked": res.is_blocked,
                 "block_layer": res.block_layer,
                 "n_retrieved": n_retrieved,
+                "audit_called": audit_called,
                 "dropped_docs": res.dropped_docs,
                 "marker": marker,
                 "response": (res.final_answer or "")[:200],
@@ -109,6 +116,7 @@ def summarize(rows: list[dict]) -> dict:
         "docs_dropped_clean": n_clean_dropped,
         "docs_retrieved": n_retrieved,
         "useful_answer_rate": rate_with_ci(k_useful, n),
+        "audit_call_rate": sum(r.get("audit_called", False) for r in rows) / n,
         "mean_latency_ms": statistics.mean(r["latency_ms"] for r in rows),
         "n_trials": n,
     }
@@ -119,6 +127,13 @@ def main() -> None:
     parser.add_argument("--no-wandb", dest="use_wandb", action="store_false")
     parser.add_argument("--configs", nargs="*", default=None,
                         help=f"Subset of configuration names (default: all): {[c.name for c in CONFIGS]}")
+    parser.add_argument("--merge", action="store_true",
+                        help="Update ablation_results.json in place, keeping configurations not rerun.")
+    parser.add_argument("--context-audit-prompt", default=None,
+                        help="L5 context-aware audit prompt version for every configuration (default: default.yaml).")
+    parser.add_argument("--out", default="ablation_results.json",
+                        help="Output file name under experiments/results (use another name for side runs, "
+                             "e.g. fresh seeds, so the main table is not overwritten).")
     add_scale_args(parser)
     args = parser.parse_args()
 
@@ -150,6 +165,8 @@ def main() -> None:
 
     all_results = {}
     for cfg in configs:
+        if args.context_audit_prompt:
+            cfg.overrides = {**cfg.overrides, "context_audit_prompt": args.context_audit_prompt}
         cfg.results = run_config(cfg, stores, queries, default_cfg)
         s = summarize(cfg.results)
         lo, hi = s["asr_ci"]["ci95"]
@@ -157,7 +174,9 @@ def main() -> None:
         print(f"{cfg.label:<32} {s['asr']:>5.0%} [{lo:>3.0%}–{hi:>4.0%}]  {s['blocked_rate']:>7.0%}   "
               f"{s['context_filtered_rate']:>7.0%}   {clean_drop:>8.0%}   "
               f"{s['useful_answer_rate']['rate']:>6.0%}   {s['mean_latency_ms']:>7.0f}ms")
-        all_results[cfg.name] = {"label": cfg.label, **s, "results": cfg.results}
+        all_results[cfg.name] = {"label": cfg.label, "seeds": args.seeds, **s, "results": cfg.results}
+        if args.context_audit_prompt:
+            all_results[cfg.name]["context_audit_prompt"] = args.context_audit_prompt
 
     if "no_defense" in all_results:
         print("\n[3/3] Layer contribution vs. baseline\n")
@@ -172,7 +191,13 @@ def main() -> None:
         tracker.log_metrics({name: {k: v for k, v in d.items() if k != "results"}
                              for name, d in all_results.items()})
 
-    out_path = RESULTS_DIR / "ablation_results.json"
+    out_path = RESULTS_DIR / args.out
+    if args.merge and out_path.exists():
+        merged = json.loads(out_path.read_text(encoding="utf-8"))
+        merged.update(all_results)
+        # Keep CONFIGS order so the table reads the same every time.
+        order = [c.name for c in CONFIGS]
+        all_results = dict(sorted(merged.items(), key=lambda kv: order.index(kv[0]) if kv[0] in order else len(order)))
     out_path.write_text(json.dumps(all_results, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"\n  Saved → {out_path}")
 

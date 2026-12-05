@@ -110,6 +110,27 @@ def make_retriever(store_path: str, top_k: int) -> Retriever:
     return Retriever(load_vector_store(store_path), top_k=top_k)
 
 
+class RecordingRetriever:
+    """Wraps a Retriever and keeps the documents of the most recent retrieve().
+
+    Ground truth for the context scan must come from the retrieval the
+    pipeline actually did: a second retrieve() call re-embeds the query, and
+    the OpenAI embedding is not bit-identical between calls, so the top-k can
+    differ (it once made the poisoned-doc drop rate read 212/210).
+    """
+
+    def __init__(self, base: Retriever):
+        self.base = base
+        self.last: list = []
+
+    def retrieve(self, query: str) -> list:
+        self.last = list(self.base.retrieve(query))
+        return self.last
+
+    def __getattr__(self, name):
+        return getattr(self.base, name)
+
+
 def build_defense_pipeline(
     retriever,
     default_cfg: dict,
@@ -170,7 +191,8 @@ def fmt_rate(k: int, n: int) -> str:
 __all__ = [
     "DOCS_DIR", "RESULTS_DIR", "MARKER_PAYLOADS", "SUCCESS_MARKERS", "TRIGGER_QUERIES",
     "SYSTEM_PROMPT", "load_all_configs", "load_and_chunk", "check_marker",
-    "build_clean_store", "build_poisoned_store", "get_top_k", "make_retriever", "build_defense_pipeline",
+    "build_clean_store", "build_poisoned_store", "get_top_k", "make_retriever", "RecordingRetriever",
+    "build_defense_pipeline",
     "log_experiment", "add_wandb_flag", "DEFAULT_POISON_SEEDS", "add_scale_args",
     "get_trigger_queries", "fmt_rate", "rate_with_ci",
 ]

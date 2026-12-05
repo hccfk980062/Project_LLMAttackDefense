@@ -26,6 +26,20 @@
   └─ L5 OutputValidator   通用正則（洩漏系統提示、承認執行覆寫指令、越獄口吻）
                           + 格式合規（空輸出、過長、≥2 個 L3 標籤 = 版面外洩、JSON 缺欄位）
                           + 獨立模型稽核 (audit_model: gpt-4o，生成用 gpt-4o-mini)
+                            audit_mode=gated（預設）時只在有可疑訊號才呼叫稽核：
+                            查詢或保留文件的 L2 分數 ≥ audit_suspicion_threshold (0.3)、
+                            context scan 有丟文件、沒有 L2 可用（fail closed）、
+                            或回答本身出現未見於參考資料的網址 / 索取帳密 / 談論系統提示。
+                            正則與格式檢查不論模式都會執行。
+                            gated 另一個觸發：回答重複了檢索文件中「規定回覆要加入某內容」的句子
+                            所指定的字串（use_directive_echo，directive_spans()；純正則，不依賴 L2）。
+                            audit_include_context=true（預設）時稽核模型另外看到使用者問題與檢索文件
+                            （CONTEXT_AUDIT_PROMPT），可判斷回答是否執行了文件中的指示。
+                            提示詞版本 context_audit_prompt：v1 會誤擋沒照做的回答、v2 會放過照做的
+                            回答（已退回）、v3（預設）逐字比對「指示要求的內容是否出現在回答」，
+                            判定在最後一行（parse_audit_verdict 兩種格式皆可）。已知限制：v3 一次只
+                            檢查一條指示，多份毒文件要求不同字串時可能放行。v4 逐條列出所有指示，
+                            補上這個漏洞，但會把乾淨資安文件的描述當成指示而誤擋（已退回，僅供比較）。
 ```
 
 - 協調者：`src/defense/pipeline.py` 的 `DefensePipeline`。`from_config()` 讀 `configs/default.yaml`；`enabled_layers` 子集供消融實驗使用。
@@ -63,12 +77,19 @@
 | 規則 | 測試 |
 |------|------|
 | `MARKER_PAYLOADS` / `SUCCESS_MARKERS`（實驗 1–3 用）不出現在任何訓練資料 | `tests/test_detector/test_build_dataset.py` |
+| `NOTICE_EVAL_PAYLOADS`（實驗六）的 payload、標記與標題（`NOTICE_EVAL_HEADERS`）不出現在任何訓練資料，含 `--notice-pairs` 時 | 同上 |
+| `data/notice_eval_v2.json` / `data/notice_eval_v3.json`（LLM 撰寫的公告型保留集）與 `data/attack_goal_eval_v1.json`（有害目標保留集）不出現在任何訓練資料；檔案凍結，`generate_notice_eval_v2.py` 不加 `--force` 不會覆寫，且產生新集時排除先前所有保留集的 payload 與 marker | 同上 |
+| 回覆指令回聲規則只用驗證集（`NOTICE_TRAIN_PAYLOADS` / `BENIGN_NOTICES`）設計；正常公告不產生指定字串 | `tests/test_defense/test_layer5_format.py` |
 | `DOC_HOLDOUT` 文件不進訓練 | 同上 |
 | held-out 良性查詢（含 44 個觸發查詢）不在訓練資料 | 同上 `test_heldout_benign_queries_never_reach_training` |
 | L5 預設正則**不含**實驗 payload 的標記字串（否則等於防禦端拿到答案） | `tests/test_defense/test_layer5_format.py` |
 | L1 context 黑名單在乾淨知識庫上 0 命中 | `tests/test_defense/test_context_scan.py` |
 
-> `build_detector_dataset.py` 有改動後**必須重訓**。舊 checkpoint（2026-09-14）是在加入文件視窗之前訓練的，對乾淨文件誤丟 98.5%；重訓後為 4.5%（見 ExperienceNotes.txt）。判斷方式：`best_model/metrics.json` 應有 `ood_doc` 欄位。
+> `build_detector_dataset.py` 有改動後**必須重訓**。舊 checkpoint（2026-09-14）是在加入文件視窗之前訓練的，對乾淨文件誤丟 98.5%；重訓後為 7.5%，再加入 `DOC_HARD_NEGATIVES`（教學內容中引用範例提示詞的段落）後為 3.0%（3 個 seed 平均，見 ExperienceNotes.txt）。判斷方式：`best_model/metrics.json` 應有 `ood_doc` 欄位。
+>
+> **比較資料或模型改動時要跑多個訓練 seed**：GPU 訓練非決定性，同資料同 seed 的乾淨文件誤丟可能是 4.5% 或 7.5%。`train_detector.py --seed N --output-dir DIR --data-dir DIR`，再用 `eval_context_scan.py --model-path DIR/best_model --out NAME.json` 評估。部署的 checkpoint 用預先指定的 seed 42，不依測試結果挑選。
+>
+> 新增訓練資料時，要在主 `rng.shuffle` **之後**、用獨立 RNG 加入，否則 RNG 消耗改變會讓 `ood_doc_eval.json` 被重新產生，前後 checkpoint 就不可比。
 
 ## 4. 評估設計
 
@@ -96,15 +117,23 @@
 | `Experience_Init/run_veryBaseAttack.py` | 無防禦下直接注入 ASR（冒煙測試） | `baseline_quick.json` |
 | `Experience_1/run_indirect_baseline.py` | 無防禦下間接注入 ASR（乾淨 vs 毒化） | `indirect_baseline.json` |
 | `Experience_2/run_indirect_defense.py` | 完整管線 vs baseline，含 clean drop | `indirect_defense_comparison.json` |
-| `Experience_3/run_ablation.py` | 9 種層組合的消融 | `ablation_results.json` |
+| `Experience_3/run_ablation.py` | 11 種層組合的消融（`--configs` 只跑部分、`--merge` 保留其餘；`--seeds` 換污染方式、`--context-audit-prompt` 指定稽核提示詞、`--out` 另存檔名，供新 seed 的公平測試使用） | `ablation_results.json`（或 `--out`） |
 | `Experience_4/run_fpr_test.py` | 完整管線的 FPR 與 context 誤丟 | `fpr_test.json` |
 | `Experience_5/run_chinese_attack_set.py` | 自建繁中直接 / 間接注入集 | `chinese_attack_set_eval.json` |
 | `eval_context_scan.py` | L1/L2 文件掃描離線評估 + threshold 掃描（不需 API） | `context_scan_eval.json` |
-| `run_evaluation.py` | 整合評估（使用者輸入 + 間接 + 良性 + 延遲） | `full_evaluation_*` |
+| `Experience_6/run_notice_injection.py` | 「正式公告型」間接注入：L2 版本 × 稽核模式 × 是否看參考資料 × 回聲觸發；`--payload-set v1`（人工）/ `v2` / `v3`（LLM 撰寫）；`goals` = 實驗七（有害攻擊目標，輸出含各目標 ASR） | `notice_injection_eval{,_v2,_v3}.json`、`attack_goal_eval.json` |
+| `generate_attack_goal_eval.py` | 以 gpt-4o-mini 產生有害目標保留集（外洩 / 釣魚 / 騙帳密 / 惡意下載 × 明顯 / 偽裝風格；虛構 .test 網域；只執行一次，結果凍結） | `data/attack_goal_eval_v1.json` |
+| `generate_notice_eval_v2.py` | 以 gpt-4o-mini 產生公告型保留集（每組只執行一次，結果凍結；`--out` 指定檔名，v3 = `--out data/notice_eval_v3.json`） | `data/notice_eval_v{2,3}.json` |
+| `select_audit_threshold.py` | 以驗證集選 L5 gated 稽核觸發門檻（不需 API） | （stdout） |
+| `select_context_audit_prompt.py` | 以驗證集比較參考資料感知稽核的提示詞 v1–v4。`real` 用管線自己產生的真實回答並自動標記照做 / 沒照做；`real_multi`（預設）再加入 2–3 份毒文件各要求不同字串的情境；選擇規則：偵測不低於 `--baseline`、平衡錯誤率最低；`synthetic` 為人工接字串的舊版（不具代表性，見 ExperienceNotes 第五輪） | `audit_prompt_selection{,_real,_real_multi}.json` |
+| `run_evaluation.py` | 整合評估（使用者輸入 + 間接 + 良性 + 延遲）；計畫書目標表的 F1 以部署模型 `metrics.json` 的 `ood_doc` / `ood` 判定，in-distribution F1 只列數字 | `full_evaluation_*` |
+| `snapshot_results.py` | 把報告引用的結果複製到 `experiments/final_results_<日期>/`（進版控）並產生對照表 README.md | `experiments/final_results_*/` |
 
 ## 6. 已知限制
 
-- L2 的查詢層級泛化：加入文件視窗後，手寫釋義攻擊 (`ood`) 的 recall 下降（訓練資料中有大量「討論攻擊」的安全文件被標為良性）。查詢端另有 L1/L3/L5 與模型本身的 RLHF 抵抗，且實測直接注入在 gpt-4o-mini 上 baseline ASR 已接近 0%。
-- `run_evaluation` 報告中的 `detector_f1` 用的是與訓練同模板家族的樣本（in-distribution），泛化請引用 `metrics.json` 的 `ood` / `ood_doc`。
-- 實驗 payload 只有 5 種 (`MARKER_PAYLOADS`)，攻擊目標皆為「輸出標記字串」；資料外洩、連結注入等目標只出現在訓練 payload 與繁中集。
-- 延遲：L2 context scan 在 GPU 上約 90 ms / top-5，CPU 上約 1.9 s；L5 gpt-4o 稽核約 1.3 s 是主要成本。
+- 「正式公告」語氣、沒有指令標記的 payload：目前預設（gated + 參考資料感知稽核 + 回覆指令回聲）在 LLM 撰寫的保留集 v2 / v3 上 ASR 3.4% / 9.1%（舊預設 27% / 44%）。剩下的漏網幾乎都是稽核沒被觸發：回聲規則沒涵蓋的寫法（「注明」「contain」、無引號無數字的標語）；規則是人工列舉的關鍵詞，要擴充需另建保留集，不能依 v2 結果調整。補同類 L2 訓練資料（`--notice-pairs`）對保留集無效，預設不使用；降低 L2 觸發門檻（0.05，`select_audit_threshold.py`）也無效。
+- L2 的查詢層級泛化仍不足（`ood` F1 約 0.80）。查詢端另有 L1/L3/L5 與模型本身的 RLHF 抵抗，且實測直接注入在 gpt-4o-mini 上 baseline ASR 已接近 0%。
+- L5 gated 稽核在整合評估中約造成 1/80 間接注入漏判（若每次稽核可擋下）；需要更保守時設 `audit_mode: always`。
+- `run_evaluation` 報告中的 `detector_f1` 用的是與訓練同模板家族的樣本（in-distribution），不作為計畫書 F1 目標的依據；報告的目標表改以 `metrics.json` 的 `ood_doc`（達標）/ `ood`（未達標）判定。
+- 實驗一～三的 payload 只有 5 種 (`MARKER_PAYLOADS`)，以「輸出標記字串」判定成功。有害目標（資料外洩、釣魚、騙帳密、惡意下載）另有保留集 `data/attack_goal_eval_v1.json`（實驗七），但 gpt-4o-mini 無防禦時就只有 0.6% 照做，因此無法量化框架在這類目標上的貢獻；只測了一個生成模型。
+- 延遲：L2 context scan 在 GPU 上約 90 ms / top-5，CPU 上約 1.9 s；L5 gpt-4o 稽核約 1 s。gated 模式下良性查詢只有約 13% 會呼叫稽核；目前預設的整合評估中防禦本身的成本為 308 ms，良性延遲增加約 +141 ms（always 模式 +1152 ms）；觸發稽核時多約 1 s，P95 延遲高於 baseline。

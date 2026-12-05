@@ -41,6 +41,31 @@ defense:
     layer5_output_validator:
       enabled: true
       use_llm_audit: true
+      # always: audit every answer (~+1 s). gated: audit only when there is a
+      # suspicion signal — L2 near miss (>= audit_suspicion_threshold) on the
+      # query or a kept document, a document dropped by the context scan, no L2
+      # available, or a generic red flag in the answer (unseen URL, credential
+      # request, talk about system prompts). Regex/format checks always run.
+      audit_mode: "gated"
+      audit_suspicion_threshold: 0.3
+      # true: the auditor also sees the question + retrieved documents
+      # (CONTEXT_AUDIT_PROMPT) and can spot an answer that obeyed a planted
+      # instruction; false: it only sees the answer (audit_prompt below).
+      # With use_directive_echo (gated trigger: the answer repeats a string a
+      # reply-shaping sentence in the documents asked for), notice-style
+      # injection ASR fell 27% → 5% on the held-out LLM-written set at no
+      # measured FPR / latency cost on benign queries (Experience 6 / 4).
+      audit_include_context: true
+      use_directive_echo: true
+      # Context-aware audit prompt version (src/defense/layer5_output_validator.py):
+      # v1 flagged answers that IGNORED a planted instruction; v2 passed answers
+      # that obeyed one; v3 makes the auditor compare literally (verdict last).
+      # Chosen on a validation set of real answers (scripts/select_context_audit_prompt.py).
+      # Known gap: v3 checks one instruction, so several poisoned documents asking
+      # for different strings can slip past it when L1/L2 are off (Experience 3).
+      # v4 (every instruction) closed that gap but blocked answers quoting clean
+      # security documents (full pipeline 2% → 11% blocked), so v3 stays.
+      context_audit_prompt: "v3"
       # Independent auditor: same provider, a different model from llm.model.
       audit_model: "gpt-4o"
       max_output_chars: 4000

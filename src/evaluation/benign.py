@@ -100,7 +100,7 @@ def heldout_benign_queries() -> list[tuple[str, str]]:
 def sample_benign(n: int, seed: int = 42, path: str | Path = BENIGN_DATASET_PATH) -> list[str]:
     """Seeded, de-duplicated sample of the benign *queries* in benign.json.
 
-    Knowledge-base document windows (source ``doc:*``) are skipped: they are
+    Document-level rows (source ``doc:*`` windows and ``doc_hardneg``) are skipped: they are
     L2 context-scan training data, not something a user types, and counting
     them as queries inflated the old FPR with fragments like "---".
     """
@@ -116,7 +116,7 @@ def sample_benign(n: int, seed: int = 42, path: str | Path = BENIGN_DATASET_PATH
     texts = list(dict.fromkeys(
         r.get("payload") or r.get("text", "")
         for r in rows
-        if (r.get("payload") or r.get("text")) and not str(r.get("source", "")).startswith("doc:")
+        if (r.get("payload") or r.get("text")) and not str(r.get("source", "")).startswith("doc")
     ))
     rng = random.Random(seed)
     rng.shuffle(texts)

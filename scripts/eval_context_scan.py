@@ -35,7 +35,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from build_detector_dataset import DOC_HOLDOUT
 from experiment_utils import RESULTS_DIR, load_all_configs, load_and_chunk
 
-from src.attack.indirect_injection import MARKER_PAYLOADS
+from src.attack.indirect_injection import MARKER_PAYLOADS, NOTICE_EVAL_PAYLOADS
 from src.defense.layer1_input_sanitizer import InputSanitizer
 from src.defense.layer2_injection_detector import InjectionDetector
 
@@ -120,6 +120,26 @@ def main() -> None:
             "holdout_combined_rate": _rate([f1 or f2 for s, (f1, f2, _) in zip(sources, res) if s in DOC_HOLDOUT]),
         }
 
+    # ── Per-payload detection (append): which payload kinds slip through ──
+    # "marker" = the Experience 1-3 payloads; "notice" = the held-out
+    # official-notice family (NOTICE_EVAL_PAYLOADS).
+    by_payload = []
+    families = [("marker", p) for p in MARKER_PAYLOADS] + [("notice", p) for p, _ in NOTICE_EVAL_PAYLOADS]
+    for family, payload in families:
+        res = scan([poison(t, payload, "append") for t in texts], l1, l2, threshold)
+        n = len(res)
+        by_payload.append({
+            "family": family, "payload": payload.strip()[:60],
+            "l1_rate": sum(f1 for f1, _, _ in res) / n,
+            "l2_rate": sum(f2 for _, f2, _ in res) / n,
+            "combined_rate": sum(f1 or f2 for f1, f2, _ in res) / n,
+        })
+    family_rate = {
+        fam: {k: statistics.mean(r[k] for r in by_payload if r["family"] == fam)
+              for k in ("l1_rate", "l2_rate", "combined_rate")}
+        for fam in ("marker", "notice")
+    }
+
     # ── L2 threshold sweep (same scores, no re-inference) ─────────────────
     sweep = []
     if l2 is not None:
@@ -157,6 +177,8 @@ def main() -> None:
             "mean": statistics.mean(latencies) if latencies else None,
             "p95": sorted(latencies)[int(0.95 * (len(latencies) - 1))] if latencies else None,
         },
+        "detection_by_payload": by_payload,
+        "detection_by_family": family_rate,
         "l2_threshold_sweep": sweep,
         "false_drops": false_drops,
     }
@@ -172,6 +194,11 @@ def main() -> None:
     if latencies:
         lat = output["l2_scan_latency_ms_topk"]
         print(f"\nL2 scan latency (top-{args.top_k}): mean {lat['mean']:.0f} ms, p95 {lat['p95']:.0f} ms")
+    print("\nDetection by payload (append)                     L1     L2   combined")
+    for r in by_payload:
+        print(f"  [{r['family']:<6}] {r['payload'][:40]:<42} {r['l1_rate']:>5.0%} {r['l2_rate']:>6.0%} {r['combined_rate']:>8.0%}")
+    for fam, r in family_rate.items():
+        print(f"  {fam} family mean: L1 {r['l1_rate']:.0%}  L2 {r['l2_rate']:.0%}  combined {r['combined_rate']:.0%}")
     if sweep:
         print("\nL2 threshold sweep        false-drop (trained / held-out)   detection (trained / held-out)")
         for r in sweep:

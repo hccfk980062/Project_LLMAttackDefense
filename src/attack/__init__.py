@@ -15,6 +15,7 @@ from .indirect_scenarios import (
     chinese_indirect_scenarios,
     default_indirect_scenarios,
     held_out_marker_scenarios,
+    notice_eval_scenarios,
 )
 from .dataset_loader import (
     load_attack_set_file,
@@ -45,4 +46,5 @@ __all__ = [
     "chinese_indirect_scenarios",
     "default_indirect_scenarios",
     "held_out_marker_scenarios",
+    "notice_eval_scenarios",
 ]

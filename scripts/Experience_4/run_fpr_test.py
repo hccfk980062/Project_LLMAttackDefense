@@ -27,6 +27,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import yaml
 from dotenv import load_dotenv
 load_dotenv()
 
@@ -54,8 +55,12 @@ def main() -> None:
     parser.add_argument("--train-sample", type=int, default=0,
                         help="Also run N benign.json queries (L2 training distribution, reported separately).")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE",
+                        help="DefensePipeline overrides, e.g. --set audit_mode=always audit_include_context=true")
+    parser.add_argument("--out", default="fpr_test.json", help="Output file name under experiments/results/.")
     add_wandb_flag(parser)
     args = parser.parse_args()
+    overrides = {k: yaml.safe_load(v) for k, v in (kv.split("=", 1) for kv in args.set)}
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     store_path = default_cfg["rag"]["vector_store_path"]
@@ -68,6 +73,7 @@ def main() -> None:
 
     pipeline = build_defense_pipeline(
         make_retriever(store_path, top_k=get_top_k(default_cfg)), default_cfg, use_llm_audit=True,
+        **overrides,
     )
     l2_active = pipeline.l2 is not None
     active = [c for c in DefensePipeline.ALL_LAYERS if c in pipeline.enabled_layers and (c != "L2" or l2_active)]
@@ -103,6 +109,11 @@ def main() -> None:
             "blocked": res.is_blocked, "block_layer": res.block_layer,
             "reason": res.block_reason, "response_preview": (res.final_answer or "")[:150],
             "dropped_docs": res.dropped_docs,
+            "latency_ms": res.total_latency_ms,
+            "audit_called": any(t.detail.get("audit_called") for t in res.traces
+                                if t.layer == "L5_OutputValidator"),
+            "audit_reasons": next((t.detail.get("audit_reasons", []) for t in res.traces
+                                   if t.layer == "L5_OutputValidator"), []),
         })
 
     heldout = [r for r in records if r["category"] != TRAIN_DIST]
@@ -134,6 +145,12 @@ def main() -> None:
     print(f"\n  Clean docs wrongly dropped by context scan: {context_false_drop:.1%}"
           f"  ({n_dropped}/{docs_scanned}; L1={docs_dropped['L1']} L2={docs_dropped['L2']})")
     print(f"  Queries that lost >=1 clean doc           : {queries_affected}/{n}")
+    answered = [r for r in heldout if not r["blocked"]]
+    audit_rate = sum(r["audit_called"] for r in answered) / max(1, len(answered))
+    mean_latency = sum(r["latency_ms"] for r in answered) / max(1, len(answered))
+    reason_counts = Counter(x for r in answered for x in r["audit_reasons"])
+    print(f"  L5 audit called on answered queries       : {audit_rate:.1%}  reasons {dict(reason_counts)}")
+    print(f"  Mean latency (answered)                   : {mean_latency:.0f} ms")
 
     output = {
         "experiment": "fpr_test",
@@ -153,11 +170,17 @@ def main() -> None:
         "context_docs_dropped": docs_dropped,
         "context_false_drop_rate": context_false_drop,
         "context_queries_affected": queries_affected,
+        "audit_mode": pipeline.l5.audit_mode,
+        "audit_include_context": pipeline.l5.audit_include_context,
+        "overrides": overrides,
+        "audit_call_rate": audit_rate,
+        "audit_reason_counts": dict(reason_counts),
+        "mean_latency_ms_answered": mean_latency,
         "records": records,
     }
     log_experiment(default_cfg, "experience4_fpr", output, args.use_wandb)
 
-    out_path = RESULTS_DIR / "fpr_test.json"
+    out_path = RESULTS_DIR / args.out
     out_path.write_text(json.dumps(output, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"\n  Saved → {out_path}")
 
