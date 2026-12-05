@@ -7,7 +7,8 @@ Research on Prompt Injection Attack and Defense Framework for RAG Systems
 整理日期：2026-12-06（內容對應 2026-12-06 第六輪的程式與結果）
 
 本文件統整專題「目前有什麼」：研究目標、系統組成、資料、實驗與結果、執行方式與限制。
-本期變更的細節見 ProgressReport_20261025.txt；程式架構細節見 docs/ARCHITECTURE.md；
+各期變更與「與計畫書的差異」見 ProgressReport_20261206.txt（前一期 ProgressReport_20261025.txt）；
+程式架構細節見 docs/ARCHITECTURE.md；
 逐次實驗紀錄見 ExperienceNotes.txt。
 
 
@@ -329,7 +330,8 @@ Prompt Injection 被 OWASP LLM Top 10（2025）列為 LLM 應用的首要風險�
 七、重要檔案位置
 ================================================================================
   ProjectProposal.pdf                 計畫書
-  ProgressReport_20261025.txt         本期進度報告（問題、修正、結果）
+  ProgressReport_20261206.txt         最新進度報告（10/25 之後的問題、修正、結果，以及與計畫書的差異）
+  ProgressReport_20261025.txt         前一期進度報告
   ExperienceNotes.txt                 逐次實驗紀錄（最新結果在最末段）
   README.md                           安裝與執行步驟
   docs/ARCHITECTURE.md                資料流、模組分工、洩漏防護、指標定義
