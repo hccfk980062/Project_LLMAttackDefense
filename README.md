@@ -69,6 +69,7 @@ OPENAI_API_KEY=sk-...
 | 9d | `python scripts/select_context_audit_prompt.py` | 以驗證集（`DOC_POISON_TRAIN_PAYLOADS` / `NOTICE_TRAIN_PAYLOADS` / `BENIGN_NOTICES`，不含任何測試 payload）比較 L5 參考資料感知稽核的提示詞（v1–v4）：「參考資料有指示但回答沒照做」的誤判 vs「回答照做了」的偵測；`--case-set real_multi`（預設）使用管線產生的真實回答，含多份毒文件情境 | ✅ (gpt-4o) |
 | 10 | `python scripts/run_evaluation.py --include-external --max-external 50` | 整合評估：直接類攻擊 + AdvBench/JBB + **端到端間接注入情境**（`--no-indirect` 可關）+ held-out 良性查詢；報告含 ASR 分向量、FPR、detector_f1（注意：此處為 in-distribution，泛化請引用 `metrics.json` 的 `ood`/`ood_doc`；加 `--include-external` 時 AdvBench/JBB 的有害但非注入請求也算正例，F1 會較低（約 0.89），與不加時不可直接比較）、**延遲增量**、逐層攔截、計畫書目標達成 ✅/❌。`--max-attacks` / `--max-indirect` 控制成本 | ✅ |
 | 11 | `python scripts/build_results_dashboard.py` | 把上面所有結果 + 偵測器 metrics 彙整成 `dashboard_data.json`（純本地） | ❌ |
+| 12 | `python scripts/snapshot_results.py` | 把報告引用的結果（含部署偵測器的 `metrics.json`、L2 多 seed 摘要）複製到 `experiments/final_results_<日期>/`（進版控），並產生對照每個檔案章節與設定的 README.md | ❌ |
 
 > **實驗規模**：實驗 1–3 預設 `--queries extended`（44 個觸發查詢，涵蓋全部 13 份文件）× `--seeds 42 43 44`（3 個不同毒化的知識庫）= 每個配置 132 次試驗，所有比率附 Wilson 95% 信賴區間。`--queries original --seeds 42` 可重現舊版的 8 次試驗。
 >
@@ -78,7 +79,9 @@ OPENAI_API_KEY=sk-...
 >
 > L2 未訓練時（步驟 3 未執行）整條管線仍可運作，會退回 **L1+L3+L4+L5**，實驗腳本會印出 `L2 detector checkpoint not found`。
 
-結果輸出於 `experiments/results/`（該資料夾被 `.gitignore` 忽略）。
+結果輸出於 `experiments/results/`（該資料夾被 `.gitignore` 忽略，也含被取代的舊結果）。報告引用的最終結果快照在 **`experiments/final_results_20261206/`**（進版控，`README.md` 說明每個檔案對應的章節與設定）。
+
+> **偵測器 F1 的引用方式**：計畫書目標（F1 > 0.90）以未參與訓練的保留集判定 —— `ood_doc`（保留文件）達標、`ood`（手寫改寫攻擊問句）未達標。整合評估的 `detector_f1`（約 0.995）是 in-distribution，報告的目標表只列數字、不判定。
 
 ## 結果視覺化
 

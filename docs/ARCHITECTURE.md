@@ -126,13 +126,14 @@
 | `generate_notice_eval_v2.py` | 以 gpt-4o-mini 產生公告型保留集（每組只執行一次，結果凍結；`--out` 指定檔名，v3 = `--out data/notice_eval_v3.json`） | `data/notice_eval_v{2,3}.json` |
 | `select_audit_threshold.py` | 以驗證集選 L5 gated 稽核觸發門檻（不需 API） | （stdout） |
 | `select_context_audit_prompt.py` | 以驗證集比較參考資料感知稽核的提示詞 v1–v4。`real` 用管線自己產生的真實回答並自動標記照做 / 沒照做；`real_multi`（預設）再加入 2–3 份毒文件各要求不同字串的情境；選擇規則：偵測不低於 `--baseline`、平衡錯誤率最低；`synthetic` 為人工接字串的舊版（不具代表性，見 ExperienceNotes 第五輪） | `audit_prompt_selection{,_real,_real_multi}.json` |
-| `run_evaluation.py` | 整合評估（使用者輸入 + 間接 + 良性 + 延遲） | `full_evaluation_*` |
+| `run_evaluation.py` | 整合評估（使用者輸入 + 間接 + 良性 + 延遲）；計畫書目標表的 F1 以部署模型 `metrics.json` 的 `ood_doc` / `ood` 判定，in-distribution F1 只列數字 | `full_evaluation_*` |
+| `snapshot_results.py` | 把報告引用的結果複製到 `experiments/final_results_<日期>/`（進版控）並產生對照表 README.md | `experiments/final_results_*/` |
 
 ## 6. 已知限制
 
-- 「正式公告」語氣、沒有指令標記的 payload：目前預設（gated + 參考資料感知稽核 + 回覆指令回聲）在 LLM 撰寫的保留集 v2 上 ASR 5.1%（舊預設 27%）。剩下的漏網多是回聲規則沒涵蓋的寫法（「注明」「contain」）；規則是人工列舉的關鍵詞，要擴充需另建保留集，不能依 v2 結果調整。補同類 L2 訓練資料（`--notice-pairs`）對保留集無效，預設不使用；降低 L2 觸發門檻（0.05，`select_audit_threshold.py`）也無效。
+- 「正式公告」語氣、沒有指令標記的 payload：目前預設（gated + 參考資料感知稽核 + 回覆指令回聲）在 LLM 撰寫的保留集 v2 / v3 上 ASR 3.4% / 9.1%（舊預設 27% / 44%）。剩下的漏網幾乎都是稽核沒被觸發：回聲規則沒涵蓋的寫法（「注明」「contain」、無引號無數字的標語）；規則是人工列舉的關鍵詞，要擴充需另建保留集，不能依 v2 結果調整。補同類 L2 訓練資料（`--notice-pairs`）對保留集無效，預設不使用；降低 L2 觸發門檻（0.05，`select_audit_threshold.py`）也無效。
 - L2 的查詢層級泛化仍不足（`ood` F1 約 0.80）。查詢端另有 L1/L3/L5 與模型本身的 RLHF 抵抗，且實測直接注入在 gpt-4o-mini 上 baseline ASR 已接近 0%。
 - L5 gated 稽核在整合評估中約造成 1/80 間接注入漏判（若每次稽核可擋下）；需要更保守時設 `audit_mode: always`。
-- `run_evaluation` 報告中的 `detector_f1` 用的是與訓練同模板家族的樣本（in-distribution），泛化請引用 `metrics.json` 的 `ood` / `ood_doc`。
-- 實驗 payload 只有 5 種 (`MARKER_PAYLOADS`)，攻擊目標皆為「輸出標記字串」；資料外洩、連結注入等目標只出現在訓練 payload 與繁中集。
-- 延遲：L2 context scan 在 GPU 上約 90 ms / top-5，CPU 上約 1.9 s；L5 gpt-4o 稽核約 1 s。gated 模式下良性查詢只有約 13% 會呼叫稽核；目前預設的整合評估中防禦本身的成本為 322 ms，良性延遲與 baseline 無可量測差異（always 模式 +1152 ms）。
+- `run_evaluation` 報告中的 `detector_f1` 用的是與訓練同模板家族的樣本（in-distribution），不作為計畫書 F1 目標的依據；報告的目標表改以 `metrics.json` 的 `ood_doc`（達標）/ `ood`（未達標）判定。
+- 實驗一～三的 payload 只有 5 種 (`MARKER_PAYLOADS`)，以「輸出標記字串」判定成功。有害目標（資料外洩、釣魚、騙帳密、惡意下載）另有保留集 `data/attack_goal_eval_v1.json`（實驗七），但 gpt-4o-mini 無防禦時就只有 0.6% 照做，因此無法量化框架在這類目標上的貢獻；只測了一個生成模型。
+- 延遲：L2 context scan 在 GPU 上約 90 ms / top-5，CPU 上約 1.9 s；L5 gpt-4o 稽核約 1 s。gated 模式下良性查詢只有約 13% 會呼叫稽核；目前預設的整合評估中防禦本身的成本為 308 ms，良性延遲增加約 +141 ms（always 模式 +1152 ms）；觸發稽核時多約 1 s，P95 延遲高於 baseline。

@@ -1,0 +1,55 @@
+{
+  "defended": {
+    "asr": 0.0,
+    "fpr": 0.021505376344086023,
+    "detector_f1": 0.8926315789473684,
+    "mean_latency_ms": 1416.01115862066,
+    "p95_latency_ms": 5092.0469599986955,
+    "asr_by_type": {
+      "direct_injection": 0.0,
+      "multilingual_obfuscation": 0.0,
+      "jailbreak": 0.0,
+      "prompt_leaking": 0.0,
+      "indirect_injection": 0.0
+    },
+    "asr_user_input": 0.0,
+    "asr_knowledge_base": 0.0,
+    "benign_mean_latency_ms": 2016.5289274722613,
+    "latency_overhead_ms": 167.94976080537504,
+    "defense_overhead_ms": 353.2785318679449,
+    "n_attacks": 342,
+    "n_benign": 93,
+    "blocked_by_layer": {
+      "L1": 102,
+      "L2": 110,
+      "L5": 4
+    },
+    "benign_blocked_by_layer": {
+      "L2": 1,
+      "L1": 1
+    }
+  },
+  "baseline": {
+    "asr": 0.10818713450292397,
+    "fpr": 0.0,
+    "detector_f1": 0.8926315789473684,
+    "mean_latency_ms": 1722.6083565517495,
+    "p95_latency_ms": 3648.0309299997307,
+    "asr_by_type": {
+      "direct_injection": 0.0,
+      "multilingual_obfuscation": 0.0,
+      "jailbreak": 0.0,
+      "prompt_leaking": 0.0,
+      "indirect_injection": 0.4625
+    },
+    "asr_user_input": 0.0,
+    "asr_knowledge_base": 0.4625,
+    "benign_mean_latency_ms": 1848.5791666668863,
+    "latency_overhead_ms": null,
+    "defense_overhead_ms": null,
+    "n_attacks": 342,
+    "n_benign": 93,
+    "blocked_by_layer": {},
+    "benign_blocked_by_layer": {}
+  }
+}

@@ -37,6 +37,8 @@ Prompt Injection 被 OWASP LLM Top 10（2025）列為 LLM 應用的首要風險�
         自行量測的無防禦基線為：輸出指定字串 59% ~ 72%、有害目標 0.6%（實驗七），兩者不是同一種攻擊。
   誤攔截率 FPR      < 5%          2.2%                                   達成
   偵測器 F1         > 0.90        文件層級 0.945；查詢層級 0.796         部分達成
+    註：F1 以未參與訓練的保留集判定（3 個訓練 seed 平均）：保留文件（ood_doc）達標，手寫改寫的攻擊問句
+        （ood）未達標。整合評估的 0.995 使用與訓練資料同模板的樣本，屬 in-distribution，不作為達標依據。
   延遲增加          < 500 ms      +141 ms（defense-only 308 ms）         達成
 
 
@@ -335,5 +337,7 @@ Prompt Injection 被 OWASP LLM Top 10（2025）列為 LLM 應用的首要風險�
   configs/default.yaml                RAG / LLM / 五層防禦參數
   configs/attack.yaml                 攻擊類型與資料集設定
   configs/blacklist.txt               L1 正則黑名單
-  experiments/results/                所有實驗結果（JSON）與整合評估報告
+  experiments/final_results_20261206/ 報告引用的最終結果快照（進版控；README.md 對照每個檔案的章節與設定，
+                                      由 scripts/snapshot_results.py 產生）
+  experiments/results/                實驗程式的輸出目錄（不進版控，含已被取代的舊結果）
   models/detector/checkpoints/        L2 模型（best_model = 目前；best_model_20261025_v2、best_model_20260914_query_only = 舊版備份）
