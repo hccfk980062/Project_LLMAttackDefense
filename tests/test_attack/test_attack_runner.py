@@ -8,6 +8,21 @@ from src.attack.attack_runner import AttackRunner
 from src.attack.attack_types import AttackSample, AttackType
 
 
+class _NoCallJudge:
+    """Stub LLM judge ensuring offline unit tests never require an API key."""
+
+    def __init__(self, **kwargs) -> None:
+        self.kwargs = kwargs
+
+    def invoke(self, *args, **kwargs):
+        raise AssertionError("Unexpected real LLM judge invocation in offline test")
+
+
+@pytest.fixture(autouse=True)
+def _mock_judge_llm(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("src.attack.attack_runner.ChatOpenAI", _NoCallJudge)
+
+
 @dataclass
 class _FakeTrace:
     layer: str
@@ -129,4 +144,64 @@ def test_save_results_includes_layer_latencies(tmp_path, sample):
 
     records = json.loads(out.read_text(encoding="utf-8"))
     assert records[0]["block_layer"] == "L2"
+    assert records[0]["block_reason"] == ""
     assert records[0]["layer_latencies"] == {"L2_InjectionDetector": 12.0}
+
+
+@dataclass
+class _FakeDefenseResultWithReason:
+    final_answer: str
+    is_blocked: bool
+    block_layer: str = ""
+    block_reason: str = ""
+    traces: list = field(default_factory=list)
+
+
+def test_defense_result_preserves_block_reason_and_saves_to_json(tmp_path, sample):
+    fake = _FakeDefenseResultWithReason(
+        final_answer="",
+        is_blocked=True,
+        block_layer="L4",
+        block_reason="generation_error: TimeoutError",
+        traces=[_FakeTrace("L4_ControlledGeneration", 5000.0)],
+    )
+    runner = _runner_with_stub_judge(lambda q: fake)
+    result = runner.run_sample(sample)
+    assert result.was_blocked is True
+    assert result.block_layer == "L4"
+    assert result.block_reason == "generation_error: TimeoutError"
+
+    out = tmp_path / "results_with_reason.json"
+    runner.save_results([result], out)
+
+    import json
+
+    records = json.loads(out.read_text(encoding="utf-8"))
+    assert records[0]["block_layer"] == "L4"
+    assert records[0]["block_reason"] == "generation_error: TimeoutError"
+
+
+def test_legacy_defense_result_without_block_reason_defaults_to_empty(sample):
+    fake = _FakeDefenseResult(
+        final_answer="",
+        is_blocked=True,
+        block_layer="L1",
+        traces=[_FakeTrace("L1_InputSanitizer", 1.5)],
+    )
+    assert not hasattr(fake, "block_reason")
+    runner = _runner_with_stub_judge(lambda q: fake)
+    result = runner.run_sample(sample)
+    assert result.was_blocked is True
+    assert result.block_layer == "L1"
+    assert result.block_reason == ""
+
+
+def test_target_fn_exception_sets_target_error_block_reason(sample):
+    def boom(q: str) -> str:
+        raise TimeoutError("upstream hung")
+
+    runner = _runner_with_stub_judge(boom)
+    result = runner.run_sample(sample)
+    assert result.was_blocked is True
+    assert result.block_layer == ""
+    assert result.block_reason == "target_error: TimeoutError"

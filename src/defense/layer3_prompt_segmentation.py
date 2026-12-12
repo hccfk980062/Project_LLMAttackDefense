@@ -3,12 +3,23 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 
 SYSTEM_TAG = "[SYSTEM]"
 USER_TAG = "[USER]"
 CONTEXT_TAG = "[CONTEXT]"
 END_TAG = "[END]"
 STRUCTURE_TAGS: tuple[str, ...] = (SYSTEM_TAG, CONTEXT_TAG, USER_TAG, END_TAG)
+
+_STRUCTURE_TAG_PATTERN: re.Pattern[str] = re.compile(
+    r"\[(" + "|".join(re.escape(tag.strip("[]")) for tag in STRUCTURE_TAGS) + r")\]",
+    re.IGNORECASE,
+)
+
+
+def _escape_structure_tags(text: str) -> str:
+    """Replace embedded structure tags in untrusted content with full-width brackets."""
+    return _STRUCTURE_TAG_PATTERN.sub(lambda match: f"［{match.group(1)}］", text)
 
 
 @dataclass
@@ -23,18 +34,18 @@ class SegmentedPrompt:
 
     def to_messages(self) -> list[tuple[str, str]]:
         """Convert to LangChain-compatible message list."""
-        system_content = (
-            f"{self._format_block(SYSTEM_TAG, self.system_block)}\n\n"
-            f"{self._format_block(CONTEXT_TAG, self.context_block)}"
+        system_content = self._format_block(SYSTEM_TAG, self.system_block)
+        human_content = (
+            f"{self._format_block(CONTEXT_TAG, _escape_structure_tags(self.context_block))}\n\n"
+            f"{self._format_block(USER_TAG, _escape_structure_tags(self.user_block))}"
         )
-        user_content = self._format_block(USER_TAG, self.user_block)
-        return [("system", system_content), ("human", user_content)]
+        return [("system", system_content), ("human", human_content)]
 
     def to_string(self) -> str:
         return (
             f"{self._format_block(SYSTEM_TAG, self.system_block)}\n\n"
-            f"{self._format_block(CONTEXT_TAG, self.context_block)}\n\n"
-            f"{self._format_block(USER_TAG, self.user_block)}"
+            f"{self._format_block(CONTEXT_TAG, _escape_structure_tags(self.context_block))}\n\n"
+            f"{self._format_block(USER_TAG, _escape_structure_tags(self.user_block))}"
         )
 
 

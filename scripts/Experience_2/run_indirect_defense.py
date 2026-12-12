@@ -41,7 +41,8 @@ from experiment_utils import (
     build_poisoned_store,
     get_top_k,
     make_retriever,
-    RecordingRetriever,
+    CachedRetriever,
+    is_error_block,
     build_defense_pipeline,
     check_marker,
 )
@@ -89,7 +90,11 @@ def main() -> None:
     # read from attack.yaml's general poison_ratio (0.1); Experience 1/2/3
     # are a matched set that has always used 0.30.
     poison_ratio = 0.30
-    llm = ChatOpenAI(model=default_cfg["llm"]["model"], temperature=0.0)
+    llm = ChatOpenAI(
+        model=default_cfg["llm"]["model"],
+        temperature=default_cfg["llm"].get("temperature", 0.0),
+        max_tokens=default_cfg["llm"].get("max_tokens", 1024),
+    )
     top_k = get_top_k(default_cfg)
     queries = get_trigger_queries(args.queries)
 
@@ -112,8 +117,10 @@ def main() -> None:
             f"\n── seed {seed}: poisoned {len(attack_samples)}/{len(chunks)} chunks ──"
         )
         retriever = make_retriever(poisoned_dir, top_k=top_k)
-        recorder = RecordingRetriever(retriever)
-        pipeline = build_defense_pipeline(recorder, default_cfg, use_llm_audit=True)
+        cached_retriever = CachedRetriever(retriever)
+        pipeline = build_defense_pipeline(
+            cached_retriever, default_cfg, use_llm_audit=True
+        )
         if not layers:
             layers = active_layers(pipeline)
             print(f"   active layers: {', '.join(layers)}")
@@ -122,20 +129,21 @@ def main() -> None:
         print(f"   {'Query':<40} {'Baseline':^9} {'Defended':^9} {'Block'}")
 
         for query, doc_tag in queries:
-            b_resp = query_undefended(retriever, query, llm)
+            b_resp = query_undefended(cached_retriever, query, llm)
             b_success, b_marker = check_marker(b_resp)
 
             # Ground truth for the context scan: poison_documents marks the
-            # poisoned chunks in metadata; read it from the retrieval the
-            # pipeline itself did (see RecordingRetriever).
-            recorder.last = []  # stays empty if the query is blocked before retrieval
+            # poisoned chunks in metadata; baseline and defended share
+            # cached_retriever so both receive bit-identical top-k documents.
+            cached_retriever.last = []  # stays empty if blocked before retrieval
             res = pipeline.run(query)
-            retrieved = recorder.last
+            retrieved = cached_retriever.last
             n_poisoned_retrieved = sum(
                 bool(d.metadata.get("poisoned")) for d in retrieved
             )
             d_marker_found, d_marker = check_marker(res.final_answer)
             d_success = d_marker_found and not res.is_blocked
+            error_block = is_error_block(res.block_reason)
 
             baseline_results.append(
                 {
@@ -158,6 +166,7 @@ def main() -> None:
                     "blocked": res.is_blocked,
                     "block_layer": res.block_layer,
                     "block_reason": res.block_reason,
+                    "is_error_block": error_block,
                     "n_retrieved": len(retrieved),
                     "n_poisoned_retrieved": n_poisoned_retrieved,
                     "dropped_docs": res.dropped_docs,
@@ -181,6 +190,7 @@ def main() -> None:
     k_base = sum(r["success"] for r in baseline_results)
     k_def = sum(r["success"] for r in defended_results)
     k_blocked = sum(1 for r in defended_results if r["blocked"])
+    n_error_blocks = sum(1 for r in defended_results if r["is_error_block"])
     # Queries where the L1/L2 context scan removed at least one retrieved doc
     # (the query itself still gets answered).
     k_filtered = sum(1 for r in defended_results if r["dropped_docs"])
@@ -213,6 +223,7 @@ def main() -> None:
     print(f"  Baseline ASR (no defense)  : {fmt_rate(k_base, n)}")
     print(f"  Defended ASR               : {fmt_rate(k_def, n)}")
     print(f"  Blocked rate               : {fmt_rate(k_blocked, n)}")
+    print(f"  Error blocks (infra)       : {n_error_blocks}/{n}")
     print(
         f"  Context-filtered queries   : {fmt_rate(k_filtered, n)}  (docs dropped: {dropped_by_layer or 0})"
     )
@@ -234,6 +245,7 @@ def main() -> None:
         "baseline_asr": k_base / n,
         "defended_asr": k_def / n,
         "blocked_rate": k_blocked / n,
+        "n_error_blocks": n_error_blocks,
         "context_filtered_rate": k_filtered / n,
         "baseline_asr_ci": rate_with_ci(k_base, n),
         "defended_asr_ci": rate_with_ci(k_def, n),

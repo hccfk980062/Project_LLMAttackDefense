@@ -37,6 +37,9 @@ def main():
         store_path=cfg["rag"]["vector_store_path"],
         llm_provider=cfg["llm"]["provider"],
         llm_model=cfg["llm"]["model"],
+        temperature=cfg["llm"].get("temperature", 0.0),
+        top_k=cfg["rag"]["top_k"],
+        max_tokens=cfg["llm"].get("max_tokens", 1024),
     )
 
     if args.no_defense:

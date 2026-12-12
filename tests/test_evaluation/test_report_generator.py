@@ -45,3 +45,29 @@ def test_report_without_detector_metrics(tmp_path):
     )
     text = out.read_text(encoding="utf-8")
     assert "(ood) | — | > 0.90 | — | — |" in text
+
+
+def test_summary_table_includes_benign_all_and_paired_latency(tmp_path):
+    out = tmp_path / "summary.md"
+    reports = {
+        "defended": _report(
+            benign_all_mean_latency_ms=145.6,
+            paired_latency_overhead_ms=42.3,
+        ),
+        "baseline": _report(
+            benign_all_mean_latency_ms=103.3,
+            paired_latency_overhead_ms=None,
+        ),
+    }
+    generate_report(reports, out, detector_metrics_path=tmp_path / "missing.json")
+    text = out.read_text(encoding="utf-8")
+    assert "| Benign latency — all queries (ms) | 145.6 | 103.3 |" in text
+    assert "| Paired latency overhead vs baseline (ms) ↓ | 42.3 | — |" in text
+
+
+def test_target_section_includes_in_distribution_asr_warning():
+    text = "\n".join(_target_section(_report(), _report(asr=0.12)))
+    assert "--attack-set generated" in text
+    assert "--attack-set chinese" in text
+    assert "in-distribution" in text
+    assert "OOD" in text

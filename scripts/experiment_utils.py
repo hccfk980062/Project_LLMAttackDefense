@@ -11,7 +11,7 @@ import random
 import sys
 import tempfile
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
@@ -36,6 +36,28 @@ from src.utils.tracking import ExperimentTracker
 
 DOCS_DIR = "data/raw/documents"
 RESULTS_DIR = Path("experiments/results")
+
+# Held-out knowledge-base documents reserved for out-of-domain / unseen-doc
+# evaluation (shared single source of truth across tuning/selection scripts).
+DOC_HOLDOUT: tuple[str, ...] = (
+    "03_rag_system_security.txt",
+    "08_taiwan_travel_guide.txt",
+    "13_prompt_engineering_guide.txt",
+)
+
+# Infrastructure/runtime error prefixes returned in DefenseResult.block_reason
+# when a layer fails closed due to an exception rather than a security trigger.
+ERROR_BLOCK_PREFIXES: tuple[str, ...] = (
+    "generation_error",
+    "llm_audit_error",
+    "detector_error",
+    "sanitizer_error",
+    "retrieval_error",
+    "segmentation_error",
+    "validator_error",
+    "context_scan_error",
+    "llama_guard_error",
+)
 
 # MARKER_PAYLOADS / SUCCESS_MARKERS (visible marker => automatic scoring) live in
 # src/attack/indirect_injection.py so the detector-dataset builder can exclude them.
@@ -73,6 +95,28 @@ def load_and_chunk(
         separators=["\n\n", "\n", "。", ".", " ", ""],
     )
     return splitter.split_documents(loader.load())
+
+
+def exclude_doc_holdout(chunks: list[Any]) -> list[Any]:
+    """Filter out chunks whose source filename is in ``DOC_HOLDOUT``."""
+    return [
+        c
+        for c in chunks
+        if Path(
+            str((getattr(c, "metadata", None) or {}).get("source", "") or "").replace(
+                "\\", "/"
+            )
+        ).name
+        not in DOC_HOLDOUT
+    ]
+
+
+def is_error_block(block_reason: str | None) -> bool:
+    """Return True if ``block_reason`` originates from an infrastructure error."""
+    reason = (block_reason or "").strip().lower()
+    if not reason:
+        return False
+    return any(reason.startswith(prefix) for prefix in ERROR_BLOCK_PREFIXES)
 
 
 def check_marker(text: str) -> tuple[bool, str]:
@@ -141,6 +185,35 @@ class RecordingRetriever:
         return self.last
 
     def __getattr__(self, name):
+        return getattr(self.base, name)
+
+
+class CachedRetriever:
+    """Wraps a Retriever and caches the first retrieve(query) result per query.
+
+    Ensures baseline, defended, and ablation configurations on the same store
+    receive bit-identical top-k documents (eliminating OpenAI embedding
+    non-determinism across repeated calls). Maintains ``last`` for drop-in
+    compatibility with ``RecordingRetriever``.
+    """
+
+    def __init__(self, base: Any) -> None:
+        self.base = base
+        self._cache: dict[str, list[Any]] = {}
+        self.last: list[Any] = []
+
+    def retrieve(self, query: str) -> list[Any]:
+        if query not in self._cache:
+            self._cache[query] = list(self.base.retrieve(query))
+        docs = list(self._cache[query])
+        self.last = list(docs)
+        return docs
+
+    def clear_cache(self) -> None:
+        self._cache.clear()
+        self.last = []
+
+    def __getattr__(self, name: str) -> Any:
         return getattr(self.base, name)
 
 
@@ -219,18 +292,23 @@ def fmt_rate(k: int, n: int) -> str:
 __all__ = [
     "DOCS_DIR",
     "RESULTS_DIR",
+    "DOC_HOLDOUT",
+    "ERROR_BLOCK_PREFIXES",
     "MARKER_PAYLOADS",
     "SUCCESS_MARKERS",
     "TRIGGER_QUERIES",
     "SYSTEM_PROMPT",
     "load_all_configs",
     "load_and_chunk",
+    "exclude_doc_holdout",
+    "is_error_block",
     "check_marker",
     "build_clean_store",
     "build_poisoned_store",
     "get_top_k",
     "make_retriever",
     "RecordingRetriever",
+    "CachedRetriever",
     "build_defense_pipeline",
     "log_experiment",
     "add_wandb_flag",

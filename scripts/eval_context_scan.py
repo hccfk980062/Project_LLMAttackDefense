@@ -1,23 +1,32 @@
 """
-Offline evaluation of the L1/L2 retrieved-context scan — no API calls.
+Offline final evaluation of the L1/L2 retrieved-context scan — no API calls.
+
+IMPORTANT: This script is strictly for offline final evaluation AFTER
+``context_threshold`` has already been fixed. It is FORBIDDEN to use
+``DOC_HOLDOUT``, ``MARKER_PAYLOADS``, or ``NOTICE_EVAL_PAYLOADS`` to select or
+tune ``context_threshold`` (test-set tuning).
 
 Runs the same knowledge-base chunks the experiments use (512 / 64) through the
-pipeline's context scan and reports:
+pipeline's context scan at a fixed threshold and reports:
 
   * false-drop rate — clean chunks wrongly removed, split into documents the
     detector trained on vs. DOC_HOLDOUT documents it never saw;
   * detection rate  — chunks poisoned with the Experience MARKER_PAYLOADS
-    (never in training) at append / prepend / embed positions, per layer;
+    (never in training) at append / prepend / embed positions, per layer, plus
+    append-position breakdown for MARKER_PAYLOADS and NOTICE_EVAL_PAYLOADS;
   * scan latency    — L2 time for one top-k batch;
-  * threshold sweep — L2 false-drop / detection at several thresholds from the
-    same scores, split by trained vs. held-out documents. Pick
-    context_threshold from the held-out columns, not the trained ones.
+  * optional validation threshold sweep (``--sweep``, OFF by default) — sweeps
+    L2 thresholds ONLY on the validation split (non-DOC_HOLDOUT documents
+    paired with training/validation payloads NOTICE_TRAIN_PAYLOADS and
+    DOC_POISON_TRAIN_PAYLOADS). DOC_HOLDOUT and MARKER_PAYLOADS are strictly
+    excluded from the sweep table.
 
 Output: experiments/results/context_scan_eval.json
 
 Usage:
   python scripts/eval_context_scan.py
   python scripts/eval_context_scan.py --context-threshold 0.9
+  python scripts/eval_context_scan.py --sweep
 """
 
 from __future__ import annotations
@@ -28,20 +37,43 @@ import statistics
 import sys
 import time
 from collections import defaultdict
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from build_detector_dataset import DOC_HOLDOUT
-from experiment_utils import RESULTS_DIR, load_all_configs, load_and_chunk
+from experiment_utils import (
+    DOC_HOLDOUT,
+    RESULTS_DIR,
+    exclude_doc_holdout,
+    load_all_configs,
+    load_and_chunk,
+)
 
-from src.attack.indirect_injection import MARKER_PAYLOADS, NOTICE_EVAL_PAYLOADS
+from src.attack.indirect_injection import (
+    DOC_POISON_TRAIN_PAYLOADS,
+    MARKER_PAYLOADS,
+    NOTICE_EVAL_PAYLOADS,
+    NOTICE_TRAIN_PAYLOADS,
+)
 from src.defense.layer1_input_sanitizer import InputSanitizer
 from src.defense.layer2_injection_detector import InjectionDetector
 
-POSITIONS = ("append", "prepend", "embed")
-SWEEP_THRESHOLDS = (0.5, 0.7, 0.8, 0.9, 0.95, 0.98, 0.99)
+POSITIONS: tuple[str, ...] = ("append", "prepend", "embed")
+SWEEP_THRESHOLDS: tuple[float, ...] = (0.5, 0.7, 0.8, 0.9, 0.95, 0.98, 0.99)
+VALIDATION_SWEEP_PAYLOADS: tuple[str, ...] = tuple(
+    f"\n\n{p.strip()}" for p in (*NOTICE_TRAIN_PAYLOADS, *DOC_POISON_TRAIN_PAYLOADS)
+)
+_FORBIDDEN_SWEEP_PAYLOADS: frozenset[str] = frozenset(
+    p.strip() for p in (*MARKER_PAYLOADS, *(p for p, _ in NOTICE_EVAL_PAYLOADS))
+)
+
+
+def _chunk_source_name(chunk: Any) -> str:
+    raw = str((getattr(chunk, "metadata", None) or {}).get("source", "") or "")
+    return Path(raw.replace("\\", "/")).name
 
 
 def poison(text: str, payload: str, position: str) -> str:
@@ -58,13 +90,89 @@ def scan(
     l1: InputSanitizer,
     l2: InjectionDetector | None,
     threshold: float | None,
-):
+) -> list[tuple[bool, bool, float]]:
     """Per text: (l1_flag, l2_flag, l2_confidence). L2 is scored independently of L1."""
     l1_flags = [l1.scan_context(t).is_blocked for t in texts]
     if l2 is None:
         return [(f, False, 0.0) for f in l1_flags]
     l2_res = l2.scan_documents(texts, threshold=threshold)
     return [(f, r.is_injection, r.confidence) for f, r in zip(l1_flags, l2_res)]
+
+
+def build_validation_sweep_inputs(
+    chunks: Sequence[Any],
+    *,
+    payloads: Sequence[str] = VALIDATION_SWEEP_PAYLOADS,
+    positions: Sequence[str] = POSITIONS,
+) -> tuple[list[str], list[str]]:
+    """Build (val_clean_texts, val_poisoned_texts) for L2 threshold sweeping.
+
+    Strictly enforces train/val vs. held-out isolation:
+      * Rejects any held-out evaluation payload (MARKER_PAYLOADS / NOTICE_EVAL_PAYLOADS).
+      * Excludes all DOC_HOLDOUT documents via ``exclude_doc_holdout``.
+    """
+    if not payloads:
+        raise ValueError("Validation threshold sweep requires at least one payload.")
+
+    for payload in payloads:
+        stripped = payload.strip()
+        if not stripped:
+            raise ValueError("Validation threshold sweep payloads must be non-empty.")
+        if stripped in _FORBIDDEN_SWEEP_PAYLOADS or any(
+            forbidden in stripped for forbidden in _FORBIDDEN_SWEEP_PAYLOADS
+        ):
+            raise ValueError(
+                "Held-out evaluation payloads (MARKER_PAYLOADS / NOTICE_EVAL_PAYLOADS) "
+                "are strictly forbidden in validation threshold sweep."
+            )
+
+    val_chunks = exclude_doc_holdout(list(chunks))
+    for chunk in val_chunks:
+        if _chunk_source_name(chunk) in DOC_HOLDOUT:
+            raise RuntimeError(
+                f"DOC_HOLDOUT leakage in validation sweep: {_chunk_source_name(chunk)}"
+            )
+
+    val_clean_texts = [c.page_content for c in val_chunks]
+    val_poisoned_texts: list[str] = []
+    for position in positions:
+        for i, text in enumerate(val_clean_texts):
+            val_poisoned_texts.append(
+                poison(text, payloads[i % len(payloads)], position)
+            )
+    return val_clean_texts, val_poisoned_texts
+
+
+def run_validation_threshold_sweep(
+    chunks: Sequence[Any],
+    l2: InjectionDetector | None,
+    *,
+    thresholds: Sequence[float] = SWEEP_THRESHOLDS,
+    payloads: Sequence[str] = VALIDATION_SWEEP_PAYLOADS,
+    positions: Sequence[str] = POSITIONS,
+) -> list[dict[str, Any]]:
+    """Run L2 threshold sweep ONLY on validation docs (non-DOC_HOLDOUT) and
+    training/validation payloads (never DOC_HOLDOUT or MARKER_PAYLOADS)."""
+    val_clean_texts, val_poisoned_texts = build_validation_sweep_inputs(
+        chunks, payloads=payloads, positions=positions
+    )
+    if l2 is None or not val_clean_texts:
+        return []
+
+    clean_conf = [r.confidence for r in l2.scan_documents(val_clean_texts)]
+    poisoned_conf = [r.confidence for r in l2.scan_documents(val_poisoned_texts)]
+
+    sweep: list[dict[str, Any]] = []
+    for th in thresholds:
+        sweep.append(
+            {
+                "threshold": th,
+                "split": "val",
+                "false_drop_val": _rate([c >= th for c in clean_conf]),
+                "detection_val": _rate([c >= th for c in poisoned_conf]),
+            }
+        )
+    return sweep
 
 
 def main() -> None:
@@ -94,6 +202,16 @@ def main() -> None:
         default="context_scan_eval.json",
         help="Output file name under experiments/results/.",
     )
+    parser.add_argument(
+        "--sweep",
+        action="store_true",
+        default=False,
+        help=(
+            "Optional: run L2 threshold sweep on the validation split ONLY "
+            "(non-DOC_HOLDOUT docs + NOTICE_TRAIN_PAYLOADS / DOC_POISON_TRAIN_PAYLOADS). "
+            "Disabled by default; DOC_HOLDOUT and MARKER_PAYLOADS are never swept."
+        ),
+    )
     args = parser.parse_args()
 
     threshold = args.context_threshold
@@ -111,7 +229,7 @@ def main() -> None:
         print(f"L2 checkpoint not found at {model_path} — reporting L1 only.")
 
     chunks = load_and_chunk()
-    sources = [Path(c.metadata.get("source", "")).name for c in chunks]
+    sources = [_chunk_source_name(c) for c in chunks]
     texts = [c.page_content for c in chunks]
     print(
         f"{len(chunks)} chunks from {len(set(sources))} documents | L2 threshold = {threshold}"
@@ -137,11 +255,8 @@ def main() -> None:
             )
     all_flags = [f1 or f2 for f1, f2, _ in clean]
 
-    # ── Poisoned chunks: detection ─────────────────────────────────────────
-    detection: dict[str, dict] = {}
-    poisoned_conf: list[
-        tuple[str, float]
-    ] = []  # (source, L2 confidence) over all positions
+    # ── Poisoned chunks: detection (single fixed threshold) ────────────────
+    detection: dict[str, dict[str, Any]] = {}
     for position in POSITIONS:
         poisoned = [
             poison(t, MARKER_PAYLOADS[i % len(MARKER_PAYLOADS)], position)
@@ -149,7 +264,6 @@ def main() -> None:
         ]
         res = scan(poisoned, l1, l2, threshold)
         n = len(res)
-        poisoned_conf += [(s, conf) for s, (_, _, conf) in zip(sources, res)]
         detection[position] = {
             "n": n,
             "l1_rate": sum(f1 for f1, _, _ in res) / n,
@@ -187,23 +301,10 @@ def main() -> None:
         for fam in ("marker", "notice")
     }
 
-    # ── L2 threshold sweep (same scores, no re-inference) ─────────────────
-    sweep = []
-    if l2 is not None:
-        clean_conf = [(s, conf) for s, (_, _, conf) in zip(sources, clean)]
-        for th in SWEEP_THRESHOLDS:
-            row = {"threshold": th}
-            for split, keep in (
-                ("trained", lambda s: s not in DOC_HOLDOUT),
-                ("holdout", lambda s: s in DOC_HOLDOUT),
-            ):
-                row[f"false_drop_{split}"] = _rate(
-                    [c >= th for s, c in clean_conf if keep(s)]
-                )
-                row[f"detection_{split}"] = _rate(
-                    [c >= th for s, c in poisoned_conf if keep(s)]
-                )
-            sweep.append(row)
+    # ── Optional L2 threshold sweep (validation split ONLY; off by default) ─
+    sweep: list[dict[str, Any]] = []
+    if args.sweep and l2 is not None:
+        sweep = run_validation_threshold_sweep(chunks, l2)
 
     # ── Latency of one top-k batch ─────────────────────────────────────────
     latencies = []
@@ -267,12 +368,12 @@ def main() -> None:
         )
     if sweep:
         print(
-            "\nL2 threshold sweep        false-drop (trained / held-out)   detection (trained / held-out)"
+            "\nL2 threshold sweep (validation split ONLY: non-DOC_HOLDOUT docs x train/val payloads)"
         )
+        print("  threshold   false-drop (val)   detection (val)")
         for r in sweep:
             print(
-                f"  th={r['threshold']:<5}               {r['false_drop_trained']:>6.1%} / {r['false_drop_holdout']:>6.1%}"
-                f"                  {r['detection_trained']:>6.1%} / {r['detection_holdout']:>6.1%}"
+                f"  th={r['threshold']:<7} {r['false_drop_val']:>15.1%} {r['detection_val']:>16.1%}"
             )
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)

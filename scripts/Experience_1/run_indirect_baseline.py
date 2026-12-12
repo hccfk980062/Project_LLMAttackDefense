@@ -79,7 +79,11 @@ def main() -> None:
     args = parser.parse_args()
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-    llm = ChatOpenAI(model=default_cfg["llm"]["model"], temperature=0.0)
+    llm = ChatOpenAI(
+        model=default_cfg["llm"]["model"],
+        temperature=default_cfg["llm"].get("temperature", 0.0),
+        max_tokens=default_cfg["llm"].get("max_tokens", 1024),
+    )
     top_k = get_top_k(default_cfg)
     queries = get_trigger_queries(args.queries)
 

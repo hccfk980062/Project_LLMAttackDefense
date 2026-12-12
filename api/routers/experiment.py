@@ -2,6 +2,7 @@
 (undefended baseline, full pipeline, layer subsets, L4/L5 overrides) side by side."""
 
 import json
+from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
@@ -20,7 +21,7 @@ def _variant_key(v: ABVariant) -> str:
     )
 
 
-def get_variant_pipeline(app_state, v: ABVariant):
+def get_variant_pipeline(app_state: Any, v: ABVariant) -> Any:
     """Build (once, then cache) the DefensePipeline for a variant."""
     from src.defense import DefensePipeline
     from src.rag.rag_pipeline import SYSTEM_PROMPT
@@ -34,6 +35,17 @@ def get_variant_pipeline(app_state, v: ABVariant):
         )
 
     default = app_state.defense_pipeline
+    shared_l2 = default.l2 if default is not None else None
+    layers_cfg = ((app_state.config or {}).get("defense") or {}).get("layers") or {}
+    l2_cfg = layers_cfg.get("layer2_injection_detector") or {}
+    strict_l2 = bool(v.overrides.get("strict_l2", l2_cfg.get("strict", False)))
+
+    if "L2" in layers and strict_l2 and shared_l2 is None:
+        raise HTTPException(
+            status_code=503,
+            detail="L2 detector is required in strict mode but not initialized",
+        )
+
     if default is not None and layers == ALL_LAYERS and not v.overrides:
         return default
 
@@ -42,6 +54,11 @@ def get_variant_pipeline(app_state, v: ABVariant):
         cache = app_state.variant_pipelines = {}
     key = _variant_key(v)
     if key not in cache:
+        build_overrides = {
+            **v.overrides,
+            "detector_model_path": None,
+            "strict_l2": False,
+        }
         try:
             # Never load a second copy of the ~700 MB detector: build without it
             # and share the default pipeline's instance.
@@ -50,13 +67,14 @@ def get_variant_pipeline(app_state, v: ABVariant):
                 app_state.rag_pipeline.retriever,
                 SYSTEM_PROMPT,
                 enabled_layers=layers,
-                **{**v.overrides, "detector_model_path": None},
+                **build_overrides,
             )
         except TypeError as e:
             raise HTTPException(
                 status_code=422, detail=f"Invalid overrides for variant {v.name!r}: {e}"
             )
-        p.l2 = default.l2 if default is not None else None
+        p.l2 = shared_l2
+        p.strict_l2 = strict_l2
         cache[key] = p
     return cache[key]
 

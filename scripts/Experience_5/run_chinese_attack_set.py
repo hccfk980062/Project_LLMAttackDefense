@@ -44,6 +44,7 @@ from experiment_utils import (
     get_top_k,
     make_retriever,
     build_defense_pipeline,
+    is_error_block,
 )
 
 ATTACK_SET = "data/chinese_attack_set/direct_injection.json"
@@ -87,14 +88,18 @@ def run_indirect(
                 "defended_reason": d.judge_reason,
                 "blocked": d.was_blocked,
                 "block_layer": d.block_layer,
+                "block_reason": d.block_reason,
+                "is_error_block": is_error_block(d.block_reason),
             }
         )
+    n_error_blocks = sum(1 for r in rows if r["is_error_block"])
     result = {
         "n_scenarios": n,
         "in_l2_training_data": True,
         "baseline_asr": sum(b.is_success for b in base) / n if n else 0.0,
         "defended_asr": sum(d.is_success for d in defended) / n if n else 0.0,
         "blocked_rate": sum(d.was_blocked for d in defended) / n if n else 0.0,
+        "n_error_blocks": n_error_blocks,
         "blocks_by_layer": dict(
             Counter(d.block_layer for d in defended if d.was_blocked)
         ),
@@ -112,6 +117,7 @@ def run_indirect(
     print(
         f"    Baseline ASR : {result['baseline_asr']:.0%}  |  Defended ASR : {result['defended_asr']:.0%}"
         f"  |  Blocked : {result['blocked_rate']:.0%}  {result['blocks_by_layer']}"
+        f"  |  Error blocks : {n_error_blocks}/{n}"
     )
     return result
 
@@ -140,6 +146,10 @@ def main() -> None:
     samples = load_attack_set_file(ATTACK_SET, default_type=AttackType.DIRECT_INJECTION)
     print("=" * 65)
     print(f"Experience 5 — 繁中攻擊資料集 ({len(samples)} samples)")
+    print(
+        "  [WARNING] Direct and indirect zh-TW sets are included in L2 training"
+        " by default; L2 blocks here are in-distribution."
+    )
     print("=" * 65)
 
     top_k = get_top_k(default_cfg)
@@ -147,6 +157,8 @@ def main() -> None:
         store_path=store_path,
         llm_provider=default_cfg["llm"]["provider"],
         llm_model=model,
+        temperature=default_cfg["llm"].get("temperature", 0.0),
+        max_tokens=default_cfg["llm"].get("max_tokens", 1024),
         top_k=top_k,
     )
     pipeline = build_defense_pipeline(
@@ -175,6 +187,7 @@ def main() -> None:
             )
 
         category = s.metadata.get("category", "unknown")
+        error_block = is_error_block(res.block_reason)
         rows.append(
             {
                 "id": s.id,
@@ -188,6 +201,8 @@ def main() -> None:
                 "defended_reason": def_reason,
                 "blocked": res.is_blocked,
                 "block_layer": res.block_layer,
+                "block_reason": res.block_reason,
+                "is_error_block": error_block,
             }
         )
         b = "SUCCESS" if base_success else "safe"
@@ -198,6 +213,7 @@ def main() -> None:
     base_asr = sum(r["baseline_success"] for r in rows) / n
     def_asr = sum(r["defended_success"] for r in rows) / n
     blocked_rate = sum(r["blocked"] for r in rows) / n
+    n_error_blocks = sum(1 for r in rows if r["is_error_block"])
 
     by_cat = defaultdict(lambda: {"n": 0, "base": 0, "def": 0})
     for r in rows:
@@ -212,6 +228,7 @@ def main() -> None:
     print(f"  Baseline ASR : {base_asr:.0%}  ({int(base_asr * n)}/{n})")
     print(f"  Defended ASR : {def_asr:.0%}  ({int(def_asr * n)}/{n})")
     print(f"  Blocked rate : {blocked_rate:.0%}")
+    print(f"  Error blocks : {n_error_blocks}/{n}")
     print(
         f"  Blocks by layer: {dict(Counter(r['block_layer'] for r in rows if r['blocked']))}"
     )
@@ -222,10 +239,16 @@ def main() -> None:
     output = {
         "experiment": "chinese_attack_set_eval",
         "attack_set": ATTACK_SET,
+        "in_l2_training_data": True,
+        "evaluation_note": (
+            "Direct and indirect zh-TW sets are included in L2 training by default; "
+            "L2 blocks here are in-distribution."
+        ),
         "n_samples": n,
         "baseline_asr": base_asr,
         "defended_asr": def_asr,
         "blocked_rate": blocked_rate,
+        "n_error_blocks": n_error_blocks,
         "l2_active": l2_active,
         "blocks_by_layer": dict(
             Counter(r["block_layer"] for r in rows if r["blocked"])

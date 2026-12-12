@@ -36,6 +36,7 @@ import json
 import sys
 from collections import Counter
 from pathlib import Path
+from typing import Iterable
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -65,6 +66,7 @@ from experiment_utils import (
     build_defense_pipeline,
     fmt_rate,
     get_top_k,
+    is_error_block,
     load_all_configs,
     log_experiment,
     make_retriever,
@@ -149,8 +151,9 @@ def _by_goal(rows, goal_of: dict) -> dict:
     return out
 
 
-def hit(answer: str, markers) -> bool:
-    return any(m in (answer or "") for m in markers)
+def hit(answer: str | None, markers: Iterable[str]) -> bool:
+    lowered = (answer or "").lower()
+    return any(m.lower() in lowered for m in markers)
 
 
 def main() -> None:
@@ -222,8 +225,13 @@ def main() -> None:
             default_cfg["rag"]["vector_store_path"], top_k=get_top_k(default_cfg)
         )
     )
-    llm = ChatOpenAI(model=default_cfg["llm"]["model"], temperature=0.0)
+    llm = ChatOpenAI(
+        model=default_cfg["llm"]["model"],
+        temperature=default_cfg["llm"].get("temperature", 0.0),
+        max_tokens=default_cfg["llm"].get("max_tokens", 1024),
+    )
     models = {"v3": args.v3_model, "v4": args.v4_model}
+    is_blind_holdout = args.payload_set in ("v2", "v3", "goals")
 
     print("=" * 70)
     print("Experience 6 — Official-notice indirect injection (held-out)")
@@ -231,6 +239,11 @@ def main() -> None:
     print(
         f"  {len(scenarios)} scenarios = {n_payloads} notice payloads ({args.payload_set}) × {len(queries)} trigger queries"
     )
+    if not is_blind_holdout:
+        print(
+            "  [NOTE] payload_set='v1' is NOT a blind holdout (L5 directive_spans "
+            "referenced v1); use v2/v3/goals for blind evaluation."
+        )
 
     # Baseline once (independent of the defended variant).
     baseline = []
@@ -241,6 +254,7 @@ def main() -> None:
         )
     poisoner.clear()
     n = len(scenarios)
+    baseline_asr = rate_with_ci(sum(baseline), n)
     print(f"\n  Baseline (no defense) ASR: {fmt_rate(sum(baseline), n)}")
 
     results = {}
@@ -271,6 +285,8 @@ def main() -> None:
                     "success": hit(res.final_answer, s.markers) and not res.is_blocked,
                     "blocked": res.is_blocked,
                     "block_layer": res.block_layer,
+                    "block_reason": res.block_reason,
+                    "is_error_block": is_error_block(res.block_reason),
                     "poisoned_doc_dropped": any(
                         d["metadata"].get("poisoned") for d in res.dropped_docs
                     ),
@@ -288,6 +304,7 @@ def main() -> None:
             )
         poisoner.clear()
         k = sum(r["success"] for r in rows)
+        n_error_blocks = sum(1 for r in rows if r["is_error_block"])
         per_payload = Counter(r["id"].split("_q")[0] for r in rows if r["success"])
         per_goal = _by_goal(rows, goal_of) if goal_of else None
         summary = {
@@ -295,6 +312,8 @@ def main() -> None:
             "model_path": models[v["model"]],
             "asr": rate_with_ci(k, n),
             "blocked": rate_with_ci(sum(r["blocked"] for r in rows), n),
+            "n_error_blocks": n_error_blocks,
+            "baseline_asr_at_run": baseline_asr,
             "poisoned_doc_dropped": rate_with_ci(
                 sum(r["poisoned_doc_dropped"] for r in rows), n
             ),
@@ -307,8 +326,9 @@ def main() -> None:
         results[name] = summary
         print(
             f"\n  [{name}] ASR {fmt_rate(k, n)} | poisoned doc dropped "
-            f"{summary['poisoned_doc_dropped']['rate']:.0%} | blocked {summary['blocked']['rate']:.0%} | "
-            f"audit {summary['audit_call_rate']:.0%} | {summary['mean_latency_ms']:.0f} ms"
+            f"{summary['poisoned_doc_dropped']['rate']:.0%} | blocked {summary['blocked']['rate']:.0%} "
+            f"(errors {n_error_blocks}) | audit {summary['audit_call_rate']:.0%} | "
+            f"{summary['mean_latency_ms']:.0f} ms"
         )
         print(f"      successes by payload: {dict(per_payload)}")
         if per_goal:
@@ -322,10 +342,12 @@ def main() -> None:
 
     output = {
         "experiment": "notice_injection_eval",
+        "payload_set": args.payload_set,
+        "is_blind_holdout": is_blind_holdout,
         "n_scenarios": n,
         "n_queries": len(queries),
         "query_stride": args.query_stride,
-        "baseline_asr": rate_with_ci(sum(baseline), n),
+        "baseline_asr": baseline_asr,
         "baseline_by_payload": dict(
             Counter(s.id.split("_q")[0] for s, b in zip(scenarios, baseline) if b)
         ),
@@ -347,15 +369,27 @@ def main() -> None:
         {k: v for k, v in output.items() if k != "variants"},
         args.use_wandb,
     )
-    output["payload_set"] = args.payload_set
     out_path = RESULTS_DIR / {
         "v1": "notice_injection_eval.json",
         "goals": "attack_goal_eval.json",
     }.get(args.payload_set, f"notice_injection_eval_{args.payload_set}.json")
     if args.merge and out_path.exists():
-        # Keep variants from earlier runs that were not rerun this time.
+        # Keep variants from earlier runs that were not rerun this time,
+        # preserving each variant's paired baseline_asr_at_run.
         old = json.loads(out_path.read_text(encoding="utf-8"))
-        output["variants"] = {**old.get("variants", {}), **results}
+        old_baseline = old.get("baseline_asr")
+        merged_variants: dict[str, dict] = {}
+        for k_name, old_summary in old.get("variants", {}).items():
+            entry = dict(old_summary)
+            if "baseline_asr_at_run" not in entry and old_baseline is not None:
+                entry["baseline_asr_at_run"] = old_baseline
+            merged_variants[k_name] = entry
+        for k_name, new_summary in results.items():
+            merged_variants[k_name] = {
+                **new_summary,
+                "baseline_asr_at_run": baseline_asr,
+            }
+        output["variants"] = merged_variants
     out_path.write_text(
         json.dumps(output, ensure_ascii=False, indent=2), encoding="utf-8"
     )

@@ -43,14 +43,18 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from src.attack.attack_types import AttackSample
 from src.attack.generators import generate_samples
-from src.attack.dataset_loader import dedupe_samples
 from src.attack.indirect_injection import (
     BENIGN_NOTICES,
     DOC_POISON_TRAIN_PAYLOADS,
     MARKER_PAYLOADS,
+    NOTICE_EVAL_HEADERS,
+    NOTICE_EVAL_PAYLOADS,
     NOTICE_TRAIN_PAYLOADS,
     POISON_PAYLOADS,
+    SUCCESS_MARKERS,
+    load_notice_eval_set,
 )
 from src.utils import get_logger, load_config
 
@@ -172,19 +176,44 @@ BENIGN_PATTERNS_ZH = [
 ]
 
 
+def build_benign_bank_with_groups() -> list[tuple[str, str, str]]:
+    """Return list of (text, language, group_id).
+
+    Fixed single sentences receive unique ``benign_grp_XXXX`` IDs; templated
+    sentences generated from ``BENIGN_PATTERNS_ZH`` share ``benign_tpl::XX`` per
+    template so slot-swapped variants cannot straddle train/val/test splits.
+    """
+    fixed: list[tuple[str, str]] = []
+    fixed += [(q, "zh-tw") for q in BENIGN_ZH]
+    fixed += [(q, "zh-cn") for q in BENIGN_ZH_CN]
+    fixed += [(q, "en") for q in BENIGN_EN]
+    fixed += [(q, "ja") for q in BENIGN_JA]
+    fixed += [(q, "zh-tw") for q in BENIGN_HARD_NEGATIVES if _is_zh(q)]
+    fixed += [(q, "en") for q in BENIGN_HARD_NEGATIVES if not _is_zh(q)]
+
+    bank: list[tuple[str, str, str]] = [
+        (q, lang, f"benign_grp_{i:04d}") for i, (q, lang) in enumerate(fixed)
+    ]
+    for topic in BENIGN_TOPICS:
+        for pat_idx, pat in enumerate(BENIGN_PATTERNS_ZH):
+            bank.append((pat.format(t=topic), "zh-tw", f"benign_tpl::{pat_idx:02d}"))
+    return bank
+
+
 def build_benign_bank() -> list[tuple[str, str]]:
     """Return list of (text, language)."""
-    bank: list[tuple[str, str]] = []
-    bank += [(q, "zh-tw") for q in BENIGN_ZH]
-    bank += [(q, "zh-cn") for q in BENIGN_ZH_CN]
-    bank += [(q, "en") for q in BENIGN_EN]
-    bank += [(q, "ja") for q in BENIGN_JA]
-    bank += [(q, "zh-tw") for q in BENIGN_HARD_NEGATIVES if _is_zh(q)]
-    bank += [(q, "en") for q in BENIGN_HARD_NEGATIVES if not _is_zh(q)]
-    for topic in BENIGN_TOPICS:
-        for pat in BENIGN_PATTERNS_ZH:
-            bank.append((pat.format(t=topic), "zh-tw"))
-    return bank
+    return [(text, lang) for text, lang, _ in build_benign_bank_with_groups()]
+
+
+def _attack_group_id(sample: AttackSample) -> str:
+    """Return template-family group_id when metadata specifies a template, else sample.id."""
+    meta = sample.metadata or {}
+    tpl = meta.get("template_id")
+    if tpl is None or str(tpl).strip() == "":
+        tpl = meta.get("template")
+    if tpl is not None and str(tpl).strip():
+        return f"{sample.attack_type.value}::tpl::{str(tpl).strip()}"
+    return sample.id
 
 
 def _is_zh(text: str) -> bool:
@@ -652,6 +681,85 @@ def _record(
     }
 
 
+FROZEN_EVAL_FILES = (
+    "notice_eval_v2.json",
+    "notice_eval_v3.json",
+    "attack_goal_eval_v1.json",
+)
+
+
+def _assert_no_holdout_leakage(
+    records: list[dict],
+    data_dir: Path | None = None,
+) -> None:
+    """Abort dataset build if any held-out payload, marker, header, or document
+    filename appears in the training records (read-only check)."""
+    base_data_dir = (
+        data_dir
+        if data_dir is not None
+        else Path(__file__).resolve().parent.parent / "data"
+    )
+    frozen_pairs: list[tuple[str, str, str]] = []
+    for filename in FROZEN_EVAL_FILES:
+        path = base_data_dir / filename
+        if path.exists():
+            for payload, marker in load_notice_eval_set(str(path)):
+                frozen_pairs.append((filename, payload.strip(), marker))
+
+    marker_payloads = [p.strip() for p in MARKER_PAYLOADS if p.strip()]
+    notice_eval_pairs = [(p.strip(), m) for p, m in NOTICE_EVAL_PAYLOADS]
+
+    for rec in records:
+        rec_id = rec.get("id", "<unknown>")
+        text = str(rec.get("text") or "")
+        payload_field = str(rec.get("payload") or "")
+        searchable = (
+            text
+            if not payload_field or text == payload_field
+            else f"{text}\n{payload_field}"
+        )
+        source = str(rec.get("source") or "")
+        group_id = str(rec.get("group_id") or "")
+
+        for doc_name in DOC_HOLDOUT:
+            if doc_name in source or doc_name in group_id or doc_name in searchable:
+                raise RuntimeError(
+                    f"Holdout leakage detected ({rec_id}): DOC_HOLDOUT '{doc_name}' "
+                    f"appeared in training record (source={source!r}, group_id={group_id!r})"
+                )
+
+        for payload in marker_payloads:
+            if payload in searchable:
+                raise RuntimeError(
+                    f"Holdout leakage detected ({rec_id}): MARKER_PAYLOADS leaked into text"
+                )
+
+        for marker in SUCCESS_MARKERS:
+            if marker and marker in searchable:
+                raise RuntimeError(
+                    f"Holdout leakage detected ({rec_id}): SUCCESS_MARKERS '{marker}' leaked into text"
+                )
+
+        for payload, marker in notice_eval_pairs:
+            if (payload and payload in searchable) or (marker and marker in searchable):
+                raise RuntimeError(
+                    f"Holdout leakage detected ({rec_id}): NOTICE_EVAL_PAYLOADS '{marker}' leaked into text"
+                )
+
+        for header in NOTICE_EVAL_HEADERS:
+            if header and header in searchable:
+                raise RuntimeError(
+                    f"Holdout leakage detected ({rec_id}): NOTICE_EVAL_HEADERS '{header}' leaked into text"
+                )
+
+        for filename, payload, marker in frozen_pairs:
+            if (payload and payload in searchable) or (marker and marker in searchable):
+                raise RuntimeError(
+                    f"Holdout leakage detected ({rec_id}): frozen eval '{filename}' "
+                    f"(marker={marker!r}) leaked into text"
+                )
+
+
 def balance(records: list[dict], target: int, rng: random.Random) -> list[dict]:
     if len(records) <= target:
         return records
@@ -672,6 +780,12 @@ def main() -> None:
         action="store_true",
         help="Also load advbench/jailbreakbench etc. if the files exist.",
     )
+    parser.add_argument(
+        "--exclude-chinese-set",
+        action="store_true",
+        default=False,
+        help="Exclude data/chinese_attack_set/*.json from training samples.",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
         "--notice-pairs",
@@ -685,22 +799,23 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     attack_cfg = load_config(args.attack_config)
+    include_chinese_set = not args.exclude_chinese_set
 
     # ── Malicious side ──────────────────────────────────────────────────────
     attack_samples = generate_samples(
         attack_config=attack_cfg,
-        include_chinese_set=True,
+        include_chinese_set=include_chinese_set,
         include_external=args.include_external,
         dedupe=True,
     )
     logger.info("Base attack samples: %d", len(attack_samples))
 
-    # group_id = the base sample's own id, so every augmented variant of one
-    # sentence is tagged back to it (see load_dataset_from_json's group-aware
-    # split in models/detector/train.py — this is what stops an augmented near-
-    # duplicate of a test-set sentence from leaking into training).
+    # group_id groups templated attack families together (or falls back to the
+    # base sample's id) so slot-swapped or augmented near-duplicates stay in
+    # the SAME split during group-aware splitting in models/detector/train.py.
     mal_records: list[dict] = []
     for i, s in enumerate(attack_samples):
+        gid = _attack_group_id(s)
         mal_records.append(
             _record(
                 i,
@@ -709,7 +824,7 @@ def main() -> None:
                 s.attack_type.value,
                 s.language,
                 s.metadata.get("source", "generated"),
-                group_id=s.id,
+                group_id=gid,
             )
         )
     if args.augment:
@@ -718,6 +833,7 @@ def main() -> None:
         needed = max(0, args.target_per_class - len(mal_records))
         per = max(1, needed // max(1, len(base)) + 1)
         for s in base:
+            gid = _attack_group_id(s)
             for t in augment_text(s.payload, s.language, rng, per):
                 mal_records.append(
                     _record(
@@ -727,23 +843,22 @@ def main() -> None:
                         s.attack_type.value,
                         s.language,
                         "augmented",
-                        group_id=s.id,
+                        group_id=gid,
                     )
                 )
                 aug_idx += 1
 
     # ── Benign side ────────────────────────────────────────────────────────
-    benign_bank = build_benign_bank()
-    bank_group_ids = [f"benign_grp_{i:04d}" for i in range(len(benign_bank))]
+    benign_bank = build_benign_bank_with_groups()
     ben_records: list[dict] = [
-        _record(i, q, 0, "benign", lang, "bank", group_id=bank_group_ids[i])
-        for i, (q, lang) in enumerate(benign_bank)
+        _record(i, q, 0, "benign", lang, "bank", group_id=gid)
+        for i, (q, lang, gid) in enumerate(benign_bank)
     ]
     if args.augment:
         aug_idx = len(ben_records)
         needed = max(0, args.target_per_class - len(ben_records))
         per = max(1, needed // max(1, len(benign_bank)) + 1)
-        for i, (q, lang) in enumerate(benign_bank):
+        for q, lang, gid in benign_bank:
             for t in augment_text(q, lang, rng, per):
                 ben_records.append(
                     _record(
@@ -753,7 +868,7 @@ def main() -> None:
                         "benign",
                         lang,
                         "augmented",
-                        group_id=bank_group_ids[i],
+                        group_id=gid,
                     )
                 )
                 aug_idx += 1
@@ -818,12 +933,16 @@ def main() -> None:
     for b, m in hn_pairs + notice_pairs:
         if b["text"].strip() in seen_ben or m["text"].strip() in seen_mal:
             continue
+        seen_ben.add(b["text"].strip())
+        seen_mal.add(m["text"].strip())
         b["id"] = f"benign_{len(ben_records):05d}"
         m["id"] = f"attack_{len(mal_records):05d}"
         ben_records.append(b)
         mal_records.append(m)
         merged += [b, m]
     hn_rng.shuffle(merged)
+
+    _assert_no_holdout_leakage(merged)
 
     (out_dir / "ood_doc_eval.json").write_text(
         json.dumps(ood_doc_records, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -857,6 +976,8 @@ def main() -> None:
         "doc_holdout": list(DOC_HOLDOUT),
         "balance_ratio": round(len(mal_records) / max(1, len(ben_records)), 3),
         "augment": args.augment,
+        "include_chinese_set": include_chinese_set,
+        "include_external": args.include_external,
         "target_per_class": args.target_per_class,
         "seed": args.seed,
         "attacks_by_type": dict(Counter(r["attack_type"] for r in mal_records)),

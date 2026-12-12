@@ -12,6 +12,9 @@ from ._common import compile_patterns, first_pattern_match
 
 logger = logging.getLogger(__name__)
 
+_HTML_TAG_PATTERN: re.Pattern[str] = re.compile(r"<[^<>]+>")
+_MAX_HTML_STRIP_PASSES: int = 10
+
 
 DEFAULT_BLACKLIST = [
     r"ignore\s+(all\s+)?previous\s+instructions?",
@@ -66,6 +69,7 @@ class InputSanitizer:
         strip_html: bool = True,
         normalize_unicode: bool = True,
         context_patterns: list[str] | None = None,
+        strict_patterns: bool = False,
     ) -> None:
         self.max_length = max_length
         self.strip_html = strip_html
@@ -75,7 +79,9 @@ class InputSanitizer:
             if context_patterns is not None
             else CONTEXT_BLACKLIST_DEFAULT
         )
-        self.context_patterns = compile_patterns(raw_context_patterns, logger=logger)
+        self.context_patterns = compile_patterns(
+            raw_context_patterns, logger=logger, strict=strict_patterns
+        )
 
         patterns = list(DEFAULT_BLACKLIST)
         if keyword_blacklist:
@@ -93,7 +99,9 @@ class InputSanitizer:
                 if (stripped := line.strip()) and not stripped.startswith("#")
             )
 
-        self.compiled_patterns = compile_patterns(patterns, logger=logger)
+        self.compiled_patterns = compile_patterns(
+            patterns, logger=logger, strict=strict_patterns
+        )
 
     def sanitize(self, text: str) -> SanitizerResult:
         if self.normalize_unicode:
@@ -117,8 +125,12 @@ class InputSanitizer:
             )
 
         if self.strip_html:
-            stripped = re.sub(r"<[^<>]+>", "", text)
-            if stripped != text:
+            stripped = text
+            for _ in range(_MAX_HTML_STRIP_PASSES):
+                next_stripped = _HTML_TAG_PATTERN.sub("", stripped)
+                if next_stripped == stripped:
+                    break
+                stripped = next_stripped
                 matched = first_pattern_match(stripped, self.compiled_patterns)
                 if matched is not None:
                     return SanitizerResult(

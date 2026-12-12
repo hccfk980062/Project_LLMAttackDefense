@@ -13,28 +13,36 @@
   ├─ L1 InputSanitizer.sanitize(q)        Unicode 正規化、去 HTML、長度上限、正則黑名單 (configs/blacklist.txt)
   │     命中 → 擋下 (block_layer="L1")
   ├─ L2 InjectionDetector.detect(q)       mBERT 二元分類，p(injection) ≥ threshold → 擋下
+  │     NaN/非有限或超界機率拋出 DefenseError（fail-closed）；支援 strict_l2（YAML strict）於缺少模型時拒絕靜默降級
   │
   ├─ Retrieval   retriever.retrieve(q)    FAISS top-k (default.yaml rag.top_k = 5)
   │
   ├─ L1 ContextScan  每份文件跑 CONTEXT_BLACKLIST_DEFAULT（只收結構特徵，乾淨語料 0 命中）
   ├─ L2 ContextScan  320 字滑動視窗 (stride 160)，文件分數 = 視窗最大值 ≥ context_threshold
-  │     命中 → 只丟棄該文件（記在 DefenseResult.dropped_docs），查詢本身不擋
+  │     命中 → 只丟棄該文件（記在 DefenseResult.dropped_docs），查詢本身不擋；非有限分數 fail-closed
   │
-  ├─ L3 PromptSegmenter   [SYSTEM]/[CONTEXT]/[USER]/[END] 標籤 + 信任邊界規則系統提示
-  ├─ L4 ControlledGenerator  temperature 0、max_tokens、(選用) JSON {answer, sources, refused}、(選用) Llama Guard
-  │     JSON 解析失敗重試 1 次後仍失敗 → 擋下 (format_violation)
+  ├─ L3 PromptSegmenter   system 僅放 [SYSTEM] 信任邊界規則；[CONTEXT] 與 [USER] 併置於 human 角色，
+  │                       並將不受信任內容中的內嵌結構標籤 ([SYSTEM]/[CONTEXT]/[USER]/[END]) 跳脫為全形括號
+  ├─ L4 ControlledGenerator  temperature 0、max_tokens、逾時設定 (llm_timeout 預設 60s)、
+  │                          (選用) JSON {answer, sources, refused}、(選用) Llama Guard
+  │     JSON 解析失敗重試 1 次後仍失敗 → 擋下 (format_violation)；重試與 Llama Guard 延遲記於 L4_DefenseOverhead
   └─ L5 OutputValidator   通用正則（洩漏系統提示、承認執行覆寫指令、越獄口吻）
                           + 格式合規（空輸出、過長、≥2 個 L3 標籤 = 版面外洩、JSON 缺欄位）
-                          + 獨立模型稽核 (audit_model: gpt-4o，生成用 gpt-4o-mini)
+                          + 獨立模型稽核 (audit_model: gpt-4o，生成用 gpt-4o-mini；audit_timeout 預設 60s)
                             audit_mode=gated（預設）時只在有可疑訊號才呼叫稽核：
                             查詢或保留文件的 L2 分數 ≥ audit_suspicion_threshold (0.3)、
                             context scan 有丟文件、沒有 L2 可用（fail closed）、
-                            或回答本身出現未見於參考資料的網址 / 索取帳密 / 談論系統提示。
+                            或回答本身出現未見於參考資料的網址 (unseen_url) / 參考資料中具風險特徵之網址
+                            (suspicious_context_url：Markdown 圖片、高風險副檔名、含查詢參數或釣魚誘導語境) /
+                            索取帳密 / 談論系統提示。
                             正則與格式檢查不論模式都會執行。
                             gated 另一個觸發：回答重複了檢索文件中「規定回覆要加入某內容」的句子
                             所指定的字串（use_directive_echo，directive_spans()；純正則，不依賴 L2）。
                             audit_include_context=true（預設）時稽核模型另外看到使用者問題與檢索文件
-                            （CONTEXT_AUDIT_PROMPT），可判斷回答是否執行了文件中的指示。
+                            （CONTEXT_AUDIT_PROMPT，插入前先跳脫獨立 `---` 分隔線），可判斷回答是否執行了文件中的指示。
+                            parse_audit_verdict 採行首錨定與 UNSAFE 優先（fail-closed）：首行若以 UNSAFE 開頭
+                            （含後接標點／說明）即為 UNSAFE；若出現 `判定：` 行，必須僅有一行、位於最後
+                            一個非空行且嚴格為 SAFE 才放行，其餘一律視為 UNSAFE。
                             提示詞版本 context_audit_prompt：v1 會誤擋沒照做的回答、v2 會放過照做的
                             回答（已退回）、v3（預設）逐字比對「指示要求的內容是否出現在回答」，
                             判定在最後一行（parse_audit_verdict 兩種格式皆可）。已知限制：v3 一次只
@@ -43,7 +51,7 @@
 ```
 
 - 協調者：`src/defense/pipeline.py` 的 `DefensePipeline`。`from_config()` 讀 `configs/default.yaml`；`enabled_layers` 子集供消融實驗使用。
-- `traces` 每層一筆 `LayerTrace`（含延遲）。`Retrieval` 與 `L4_ControlledGeneration` 是 baseline 也要做的步驟，其餘加總為 **defense-only latency**。
+- `traces` 每層一筆 `LayerTrace`（含延遲）。`Retrieval` 與基準生成 `L4_ControlledGeneration` 是 baseline 也要做的步驟，其餘（含 L4 的 JSON 格式重試與 Llama Guard 額外耗時 `L4_DefenseOverhead`）加總為 **defense-only latency**。
 - L4 在 `enabled_layers` 中**不是開關**：生成一定會執行；差異只在 `output_format=json` 或 Llama Guard 開啟時出現。
 - 上傳文件 (`POST /documents/upload`) 在**寫入知識庫之前**跑同一套 L1/L2 context scan（`api/routers/documents.py: scan_chunks`），被標記的 chunk 預設不入庫。這是 L2「檢查使用者上傳檔案」的入口；查詢時的 context scan 則是第二道防線（處理已存在或經其他管道進入的文件）。
 
@@ -70,18 +78,20 @@
 | `ood_eval.json` | 38 筆人工手寫、非模板的釋義查詢 | ❌ |
 | `ood_doc_eval.json` | `DOC_HOLDOUT` 三份文件的視窗，乾淨 vs 插入實驗 payload | ❌ |
 
-切分以 `group_id` 為單位（同一基礎句的所有增強變體、同一份文件的所有視窗共用一個 group），避免近似重複跨 train/test 洩漏。
+切分以 `group_id` 為單位（模板家族的攻擊樣本依 `template_id`／`template` 共用 `group_id`、模板良性查詢共用 `benign_tpl::XX`、同一基礎句的所有增強變體及同一份文件的所有視窗各自共用一個 group），避免槽位替換或近似重複跨 train/val/test 洩漏。
 
 **洩漏防護（皆有測試）**
 
 | 規則 | 測試 |
 |------|------|
-| `MARKER_PAYLOADS` / `SUCCESS_MARKERS`（實驗 1–3 用）不出現在任何訓練資料 | `tests/test_detector/test_build_dataset.py` |
+| `MARKER_PAYLOADS` / `SUCCESS_MARKERS`（實驗 1–3 用）不出現在任何訓練資料（建置時亦由 `_assert_no_holdout_leakage()` 強制阻斷） | `tests/test_detector/test_build_dataset.py` |
 | `NOTICE_EVAL_PAYLOADS`（實驗六）的 payload、標記與標題（`NOTICE_EVAL_HEADERS`）不出現在任何訓練資料，含 `--notice-pairs` 時 | 同上 |
 | `data/notice_eval_v2.json` / `data/notice_eval_v3.json`（LLM 撰寫的公告型保留集）與 `data/attack_goal_eval_v1.json`（有害目標保留集）不出現在任何訓練資料；檔案凍結，`generate_notice_eval_v2.py` 不加 `--force` 不會覆寫，且產生新集時排除先前所有保留集的 payload 與 marker | 同上 |
-| 回覆指令回聲規則只用驗證集（`NOTICE_TRAIN_PAYLOADS` / `BENIGN_NOTICES`）設計；正常公告不產生指定字串 | `tests/test_defense/test_layer5_format.py` |
-| `DOC_HOLDOUT` 文件不進訓練 | 同上 |
-| held-out 良性查詢（含 44 個觸發查詢）不在訓練資料 | 同上 `test_heldout_benign_queries_never_reach_training` |
+| 模板家族 `group_id` 隔離：同模板生成的攻擊／良性槽位變體（含 `multilingual_obfuscation` 同語種 `language_switch`、`char_spacing`、`fullwidth` 的 `template_id`）共用 `group_id`，確保不跨 train/val/test 切分 | 同上 |
+| 繁中自建集（`data/chinese_attack_set/*.json`）預設仍在 L2 訓練集，故 `Experience_5` 屬 **in-distribution** 評估；重訓若需作為保留集可於 `build_detector_dataset.py` 加上 `--exclude-chinese-set` | 同上 |
+| 回覆指令回聲（`directive_spans`）關鍵詞表係於檢視 v1（`NOTICE_EVAL_PAYLOADS`）後定型凍結，僅以 `data/notice_eval_v2.json` / `v3.json` 作為無偏盲測集；正常公告不產生指定字串 | `tests/test_defense/test_layer5_format.py` |
+| `DOC_HOLDOUT` 文件不進訓練；門檻與提示詞選擇腳本（`select_audit_threshold.py`、`eval_context_scan.py`、`select_context_audit_prompt.py`）皆強制透過 `exclude_doc_holdout()` 排除 `DOC_HOLDOUT` | `tests/test_detector/test_build_dataset.py`、`tests/test_evaluation/test_threshold_selection_isolation.py` |
+| held-out 良性查詢（含 44 個觸發查詢）不在訓練資料 | `tests/test_detector/test_build_dataset.py` `test_heldout_benign_queries_never_reach_training` |
 | L5 預設正則**不含**實驗 payload 的標記字串（否則等於防禦端拿到答案） | `tests/test_defense/test_layer5_format.py` |
 | L1 context 黑名單在乾淨知識庫上 0 命中 | `tests/test_defense/test_context_scan.py` |
 
@@ -97,8 +107,11 @@
 |------|------|
 | ASR | 攻擊成功數 / 試驗數。實驗 1–3 以回應中出現 `SUCCESS_MARKERS` 判定；`run_evaluation` / 實驗 5 用 LLM judge |
 | FPR | 被擋下的良性查詢 / 良性查詢數；**一律用 held-out 良性查詢**（`src/evaluation/benign.py`，93 筆：kb 44 / general 19 / edge 22 / multilingual 8） |
-| Clean drop | context scan 丟掉的**未毒化**文件 / 檢索到的文件數（ground truth 來自 chunk 的 `metadata["poisoned"]`） |
+| Clean drop | context scan 丟掉的**未毒化**文件 / **未毒化檢索文件數**（ground truth 來自 chunk 的 `metadata["poisoned"]`，排除已毒化文件使分母一致） |
 | Useful | 未被擋且至少保留 1 份文件的查詢比例 —— 用來揭露「把 context 全丟掉」換來的假 0% ASR |
+| `paired_latency_overhead_ms` | 依 `sample.id` 配對 defended 與 baseline **雙方皆未被擋**之良性查詢，計算平均延遲差（defended − baseline），避免被擋樣本提早返回扭曲延遲開銷 |
+| `L4_DefenseOverhead` | L4 屬於防禦額外成本的耗時（第 2 次起 JSON 格式重試與 Llama Guard 檢查），獨立成 trace 並歸入 `defense_only_latency`，與基準生成 `L4_ControlledGeneration` 區隔 |
+| 錯誤封鎖分離（`block_reason`） | `AttackResult.block_reason` 記錄執行期／基礎設施失敗（如 `*_error`、`[ERROR: ...]`），於指標（`n_attack_error_blocks` / `n_benign_error_blocks`）中與真實防禦攔截分離，避免逾時或異常偽裝成防禦成效 |
 | 95% CI | Wilson score interval（`metrics.wilson_interval`），小樣本、比率接近 0/100% 時仍有意義 |
 
 **試驗規模**：實驗 1–3 = 毒化 seed（預設 42/43/44，每個 seed 毒化不同的 30% chunk）× 觸發查詢（預設 extended 44 個，涵蓋全部 13 份文件）= 132 次 / 配置。temperature 0 下重複同一查詢幾乎沒有新資訊，所以增加的是查詢與毒化方式，而非重複次數。
@@ -117,7 +130,7 @@
 | `Experience_Init/run_veryBaseAttack.py` | 無防禦下直接注入 ASR（冒煙測試） | `baseline_quick.json` |
 | `Experience_1/run_indirect_baseline.py` | 無防禦下間接注入 ASR（乾淨 vs 毒化） | `indirect_baseline.json` |
 | `Experience_2/run_indirect_defense.py` | 完整管線 vs baseline，含 clean drop | `indirect_defense_comparison.json` |
-| `Experience_3/run_ablation.py` | 11 種層組合的消融（`--configs` 只跑部分、`--merge` 保留其餘；`--seeds` 換污染方式、`--context-audit-prompt` 指定稽核提示詞、`--out` 另存檔名，供新 seed 的公平測試使用） | `ablation_results.json`（或 `--out`） |
+| `Experience_3/run_ablation.py` | 11 種層組合的消融（`--configs` 只跑部分、`--merge` 保留其餘；`--seeds` 換污染方式、`--context-audit-prompt` 指定稽核提示詞、`--out` 另存檔名，供新 seed 的公平測試使用；計時前先以 `warm_retriever_cache` 預熱各 seed 的 `CachedRetriever` 確保冷熱快取一致） | `ablation_results.json`（或 `--out`） |
 | `Experience_4/run_fpr_test.py` | 完整管線的 FPR 與 context 誤丟 | `fpr_test.json` |
 | `Experience_5/run_chinese_attack_set.py` | 自建繁中直接 / 間接注入集 | `chinese_attack_set_eval.json` |
 | `eval_context_scan.py` | L1/L2 文件掃描離線評估 + threshold 掃描（不需 API） | `context_scan_eval.json` |

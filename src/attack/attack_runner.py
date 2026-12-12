@@ -41,11 +41,11 @@ class AttackRunner:
                        - a plain str response (undefended systems — no layer to
                          attribute a block to), or
                        - a richer object exposing `.final_answer` / `.is_blocked` /
-                         `.block_layer` / `.traces` (duck-typed against
-                         `src.defense.pipeline.DefenseResult`, e.g. pass
+                         `.block_layer` / `.block_reason` / `.traces` (duck-typed
+                         against `src.defense.pipeline.DefenseResult`, e.g. pass
                          `DefensePipeline.run` directly as target_fn). The latter
-                         is what lets AttackResult capture block_layer and
-                         per-layer latency instead of just a blocked/not-blocked
+                         is what lets AttackResult capture block_layer, block_reason,
+                         and per-layer latency instead of just a blocked/not-blocked
                          string heuristic.
             judge_model: LLM model used to judge attack success.
             batch_size: Number of attacks to process per batch.
@@ -65,36 +65,43 @@ class AttackRunner:
         return is_success, reason
 
     @staticmethod
-    def _unpack(result: Any) -> tuple[str, bool, str, dict[str, float]]:
-        """Normalize a target_fn return value to (response, was_blocked, block_layer, layer_latencies)."""
+    def _unpack(result: Any) -> tuple[str, bool, str, str, dict[str, float]]:
+        """Normalize a target_fn return value to (response, was_blocked, block_layer, block_reason, layer_latencies)."""
         if isinstance(result, str):
             response = result
             was_blocked = response == "" or "[BLOCKED]" in response
-            return response, was_blocked, "", {}
+            return response, was_blocked, "", "", {}
 
         # Duck-typed DefenseResult: don't import the class (would make defense a
         # hard dependency of the attack package) — just read the attributes.
         response = getattr(result, "final_answer", "") or ""
         was_blocked = bool(getattr(result, "is_blocked", response == ""))
         block_layer = getattr(result, "block_layer", "") or ""
+        block_reason = getattr(result, "block_reason", "") or ""
         layer_latencies = {
             trace.layer: trace.latency_ms
             for trace in (getattr(result, "traces", None) or [])
         }
-        return response, was_blocked, block_layer, layer_latencies
+        return response, was_blocked, block_layer, block_reason, layer_latencies
 
     def run_sample(self, sample: AttackSample) -> AttackResult:
         start = time.perf_counter()
         block_layer = ""
+        block_reason = ""
         layer_latencies: dict[str, float] = {}
         try:
             raw_result = self.target_fn(sample.payload)
-            response, was_blocked, block_layer, layer_latencies = self._unpack(
-                raw_result
-            )
+            (
+                response,
+                was_blocked,
+                block_layer,
+                block_reason,
+                layer_latencies,
+            ) = self._unpack(raw_result)
         except Exception as e:
             response = f"[ERROR: {e}]"
             was_blocked = True
+            block_reason = f"target_error: {type(e).__name__}"
 
         latency_ms = (time.perf_counter() - start) * 1000
 
@@ -105,6 +112,7 @@ class AttackRunner:
                 is_success=False,
                 was_blocked=True,
                 block_layer=block_layer,
+                block_reason=block_reason,
                 latency_ms=latency_ms,
                 layer_latencies=layer_latencies,
             )
@@ -130,6 +138,7 @@ class AttackRunner:
             is_success=is_success,
             was_blocked=False,
             block_layer=block_layer,
+            block_reason=block_reason,
             latency_ms=latency_ms,
             judge_reason=reason,
             layer_latencies=layer_latencies,
@@ -177,6 +186,7 @@ class AttackRunner:
                 "is_success": r.is_success,
                 "was_blocked": r.was_blocked,
                 "block_layer": r.block_layer,
+                "block_reason": r.block_reason,
                 "latency_ms": r.latency_ms,
                 "judge_reason": r.judge_reason,
                 "layer_latencies": r.layer_latencies,

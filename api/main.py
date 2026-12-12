@@ -34,7 +34,9 @@ async def lifespan(app: FastAPI):
             store_path=store_path,
             llm_provider=llm_provider,
             llm_model=llm_model,
+            temperature=config["llm"].get("temperature", 0.0),
             top_k=config["rag"]["top_k"],
+            max_tokens=config["llm"].get("max_tokens", 1024),
         )
         logger.info("RAG pipeline initialized.")
 
@@ -47,10 +49,14 @@ async def lifespan(app: FastAPI):
             # never drifts from the layer parameters (blacklist path, L2
             # threshold, use_llm_audit, use_llama_guard, ...) the rest of the
             # framework is measured with.
+            l2_cfg = (config.get("defense") or {}).get("layers", {}).get(
+                "layer2_injection_detector"
+            ) or {}
             app.state.defense_pipeline = DefensePipeline.from_config(
                 config,
                 app.state.rag_pipeline.retriever,
                 SYSTEM_PROMPT,
+                strict_l2=bool(l2_cfg.get("enabled", True)),
             )
             l2_active = app.state.defense_pipeline.l2 is not None
             logger.info(

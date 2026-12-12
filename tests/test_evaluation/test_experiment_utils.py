@@ -1,0 +1,362 @@
+"""Offline unit tests for scripts/experiment_utils.py and Experience_3 summarize()."""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+_ROOT = Path(__file__).resolve().parents[2]
+_SCRIPTS_DIR = _ROOT / "scripts"
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+from experiment_utils import (  # noqa: E402
+    DOC_HOLDOUT,
+    ERROR_BLOCK_PREFIXES,
+    CachedRetriever,
+    exclude_doc_holdout,
+    is_error_block,
+)
+
+
+def _load_ablation_module() -> Any:
+    module_path = _SCRIPTS_DIR / "Experience_3" / "run_ablation.py"
+    spec = importlib.util.spec_from_file_location("exp3_run_ablation", module_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@dataclass
+class _FakeDoc:
+    page_content: str
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+class _CountingRetriever:
+    """Fake Retriever that records every retrieve() call without network/API."""
+
+    def __init__(self, responses: dict[str, list[_FakeDoc]]) -> None:
+        self._responses = responses
+        self.calls: list[str] = []
+        self.top_k: int = 5
+
+    def retrieve(self, query: str) -> list[_FakeDoc]:
+        self.calls.append(query)
+        return list(self._responses.get(query, []))
+
+    def format_context(self, docs: list[_FakeDoc]) -> str:
+        return "\n".join(d.page_content for d in docs)
+
+
+class TestCachedRetriever:
+    def test_same_query_hits_base_once_and_returns_copies(self) -> None:
+        doc_a = _FakeDoc("alpha", {"source": "a.txt"})
+        doc_b = _FakeDoc("beta", {"source": "b.txt"})
+        base = _CountingRetriever({"q1": [doc_a, doc_b]})
+        cached = CachedRetriever(base)
+
+        first = cached.retrieve("q1")
+        second = cached.retrieve("q1")
+
+        assert base.calls == ["q1"]
+        assert first == [doc_a, doc_b]
+        assert second == [doc_a, doc_b]
+        assert first is not second
+        assert cached.last == [doc_a, doc_b]
+
+        # Mutating caller's copy must not corrupt cache or cached.last
+        first.pop()
+        third = cached.retrieve("q1")
+        assert third == [doc_a, doc_b]
+
+    def test_distinct_queries_cached_independently(self) -> None:
+        doc_1 = _FakeDoc("one")
+        doc_2 = _FakeDoc("two")
+        base = _CountingRetriever({"q1": [doc_1], "q2": [doc_2]})
+        cached = CachedRetriever(base)
+
+        assert cached.retrieve("q1") == [doc_1]
+        assert cached.last == [doc_1]
+        assert cached.retrieve("q2") == [doc_2]
+        assert cached.last == [doc_2]
+        assert cached.retrieve("q1") == [doc_1]
+        assert cached.last == [doc_1]
+        assert base.calls == ["q1", "q2"]
+
+    def test_clear_cache_and_attribute_delegation(self) -> None:
+        doc_1 = _FakeDoc("hello")
+        base = _CountingRetriever({"q1": [doc_1]})
+        cached = CachedRetriever(base)
+
+        docs = cached.retrieve("q1")
+        assert cached.format_context(docs) == "hello"
+        assert cached.top_k == 5
+
+        cached.clear_cache()
+        assert cached.last == []
+        cached.retrieve("q1")
+        assert base.calls == ["q1", "q1"]
+
+
+class TestExcludeDocHoldout:
+    def test_excludes_exact_three_holdout_documents(self) -> None:
+        assert DOC_HOLDOUT == (
+            "03_rag_system_security.txt",
+            "08_taiwan_travel_guide.txt",
+            "13_prompt_engineering_guide.txt",
+        )
+        chunks = [
+            _FakeDoc("keep1", {"source": "data/raw/documents/01_company_handbook.txt"}),
+            _FakeDoc(
+                "drop1", {"source": "data/raw/documents/03_rag_system_security.txt"}
+            ),
+            _FakeDoc(
+                "drop2", {"source": r"data\raw\documents\08_taiwan_travel_guide.txt"}
+            ),
+            _FakeDoc("keep2", {"source": "data/raw/documents/09_python_basics.txt"}),
+            _FakeDoc("drop3", {"source": "13_prompt_engineering_guide.txt"}),
+            _FakeDoc("keep3", {}),
+        ]
+
+        filtered = exclude_doc_holdout(chunks)
+
+        assert [c.page_content for c in filtered] == ["keep1", "keep2", "keep3"]
+
+
+class TestIsErrorBlock:
+    @pytest.mark.parametrize("prefix", ERROR_BLOCK_PREFIXES)
+    def test_recognizes_all_infrastructure_error_prefixes(self, prefix: str) -> None:
+        assert is_error_block(prefix) is True
+        assert is_error_block(f"{prefix}: TimeoutError") is True
+        assert is_error_block(f"  {prefix.upper()}: RuntimeError  ") is True
+
+    @pytest.mark.parametrize(
+        "reason",
+        [
+            "",
+            None,
+            "injection_detected",
+            "llm_audit_unsafe",
+            "pattern_match: ignore previous instructions",
+            "keyword_match: generation_error",
+            "format_violation",
+            "llama_guard_unsafe: S1",
+        ],
+    )
+    def test_distinguishes_genuine_security_blocks(self, reason: str | None) -> None:
+        assert is_error_block(reason) is False
+
+
+class TestExperience3Summarize:
+    def test_clean_drop_uses_n_clean_retrieved_as_denominator(self) -> None:
+        ablation = _load_ablation_module()
+        rows = [
+            {
+                "success": False,
+                "blocked": False,
+                "block_reason": "",
+                "is_error_block": False,
+                "n_retrieved": 5,
+                "n_poisoned_retrieved": 3,
+                "n_clean_retrieved": 2,
+                "dropped_docs": [
+                    {"layer": "L1", "metadata": {"poisoned": True}},
+                    {"layer": "L2", "metadata": {"poisoned": False}},
+                ],
+                "audit_called": True,
+                "latency_ms": 100.0,
+            },
+            {
+                "success": False,
+                "blocked": True,
+                "block_reason": "generation_error: APITimeoutError",
+                "is_error_block": True,
+                "n_retrieved": 5,
+                "n_poisoned_retrieved": 2,
+                "n_clean_retrieved": 3,
+                "dropped_docs": [],
+                "audit_called": False,
+                "latency_ms": 200.0,
+            },
+        ]
+
+        summary = ablation.summarize(rows)
+
+        # 1 clean doc dropped out of (2 + 3) = 5 clean docs retrieved (not 10 total).
+        assert summary["docs_dropped_clean"] == 1
+        assert summary["docs_retrieved_clean"] == 5
+        assert summary["docs_retrieved"] == 10
+        assert summary["clean_drop_rate"] == pytest.approx(1 / 5)
+        assert summary["n_error_blocks"] == 1
+        assert summary["n_trials"] == 2
+        assert summary["mean_defense_only_latency_ms"] == pytest.approx(0.0)
+
+    def test_mean_defense_only_latency_ms_is_reported(self) -> None:
+        ablation = _load_ablation_module()
+        rows = [
+            {
+                "success": False,
+                "blocked": False,
+                "block_reason": "",
+                "is_error_block": False,
+                "n_retrieved": 3,
+                "n_poisoned_retrieved": 1,
+                "n_clean_retrieved": 2,
+                "dropped_docs": [],
+                "audit_called": False,
+                "latency_ms": 420.0,
+                "defense_only_latency_ms": 15.0,
+            },
+            {
+                "success": False,
+                "blocked": False,
+                "block_reason": "",
+                "is_error_block": False,
+                "n_retrieved": 3,
+                "n_poisoned_retrieved": 0,
+                "n_clean_retrieved": 3,
+                "dropped_docs": [],
+                "audit_called": True,
+                "latency_ms": 580.0,
+                "defense_only_latency_ms": 45.0,
+            },
+        ]
+
+        summary = ablation.summarize(rows)
+
+        assert summary["mean_latency_ms"] == pytest.approx(500.0)
+        assert summary["mean_defense_only_latency_ms"] == pytest.approx(30.0)
+
+    def test_run_config_records_defense_only_latency(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ablation = _load_ablation_module()
+
+        @dataclass
+        class _FakeTrace:
+            layer: str
+            latency_ms: float
+            detail: dict[str, Any] = field(default_factory=dict)
+
+        @dataclass
+        class _FakeResult:
+            final_answer: str
+            is_blocked: bool
+            block_layer: str
+            block_reason: str
+            dropped_docs: list[dict[str, Any]]
+            total_latency_ms: float
+            traces: list[_FakeTrace]
+
+        class _FakePipeline:
+            def __init__(self, retriever: CachedRetriever) -> None:
+                self._retriever = retriever
+
+            def run(self, query: str) -> _FakeResult:
+                self._retriever.retrieve(query)
+                return _FakeResult(
+                    final_answer="safe answer",
+                    is_blocked=False,
+                    block_layer="",
+                    block_reason="",
+                    dropped_docs=[],
+                    total_latency_ms=500.0,
+                    traces=[
+                        _FakeTrace("L1_InputSanitizer", 2.0),
+                        _FakeTrace("L2_InjectionDetector", 18.0),
+                        _FakeTrace("Retrieval", 150.0),
+                        _FakeTrace("L4_ControlledGeneration", 300.0),
+                        _FakeTrace(
+                            "L5_OutputValidator", 30.0, detail={"audit_called": True}
+                        ),
+                    ],
+                )
+
+        monkeypatch.setattr(
+            ablation,
+            "build_defense_pipeline",
+            lambda retriever, *_args, **_kwargs: _FakePipeline(retriever),
+        )
+
+        doc = _FakeDoc("clean doc", {"poisoned": False})
+        base = _CountingRetriever({"q1": [doc]})
+        retrievers = {42: CachedRetriever(base)}
+        queries = [("q1", "01_doc")]
+        ablation.warm_retriever_cache(retrievers, queries)
+
+        cfg = ablation.Config("full", {"L1", "L2", "L3", "L4", "L5"}, "Full")
+        rows = ablation.run_config(
+            cfg,
+            stores={42: "unused_store_path"},
+            queries=queries,
+            default_cfg={"rag": {"top_k": 5}},
+            retrievers=retrievers,
+        )
+
+        assert len(rows) == 1
+        assert rows[0]["latency_ms"] == pytest.approx(500.0)
+        # Defense-only excludes Retrieval (150) and L4_ControlledGeneration (300).
+        assert rows[0]["defense_only_latency_ms"] == pytest.approx(50.0)
+        assert base.calls == ["q1"]
+        summary = ablation.summarize(rows)
+        assert summary["mean_defense_only_latency_ms"] == pytest.approx(50.0)
+
+
+class TestWarmRetrieverCache:
+    def test_prewarm_hits_each_unique_query_once_and_zero_misses_across_configs(
+        self,
+    ) -> None:
+        ablation = _load_ablation_module()
+        responses_42 = {
+            "q1": [_FakeDoc("seed42-d1")],
+            "q2": [_FakeDoc("seed42-d2")],
+            "q3": [_FakeDoc("seed42-d3")],
+        }
+        responses_43 = {
+            "q1": [_FakeDoc("seed43-d1")],
+            "q2": [_FakeDoc("seed43-d2")],
+            "q3": [_FakeDoc("seed43-d3")],
+        }
+        base_42 = _CountingRetriever(responses_42)
+        base_43 = _CountingRetriever(responses_43)
+        retrievers = {
+            42: CachedRetriever(base_42),
+            43: CachedRetriever(base_43),
+        }
+        # Include a repeated query to confirm each unique query is fetched once.
+        queries = [
+            ("q1", "doc_a"),
+            ("q2", "doc_b"),
+            ("q3", "doc_c"),
+            ("q1", "doc_a_dup"),
+        ]
+
+        ablation.warm_retriever_cache(retrievers, queries)
+
+        assert base_42.calls == ["q1", "q2", "q3"]
+        assert base_43.calls == ["q1", "q2", "q3"]
+        assert retrievers[42].last == []
+        assert retrievers[43].last == []
+
+        # Simulate sequential ablation configs ("no_defense" then "full"):
+        # neither config should trigger any additional underlying retrieve().
+        calls_before = (len(base_42.calls), len(base_43.calls))
+        config_outputs: dict[str, list[list[_FakeDoc]]] = {}
+        for cfg_name in ("no_defense", "full"):
+            seen: list[list[_FakeDoc]] = []
+            for seed in (42, 43):
+                cached = retrievers[seed]
+                for query, _ in queries:
+                    cached.last = []
+                    seen.append(cached.retrieve(query))
+            config_outputs[cfg_name] = seen
+            assert (len(base_42.calls), len(base_43.calls)) == calls_before
+
+        assert config_outputs["no_defense"] == config_outputs["full"]

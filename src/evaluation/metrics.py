@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from typing import List
+import re
+from typing import Any, List
 
 import numpy as np
 from sklearn.metrics import f1_score
@@ -12,6 +14,9 @@ INDIRECT = "indirect_injection"
 # Must match src.defense.pipeline.NON_DEFENSE_TRACES (kept literal here so the
 # evaluation package doesn't import the defense stack; a test checks they agree).
 NON_DEFENSE_TRACES = ("Retrieval", "L4_ControlledGeneration")
+_ERROR_REASON_RE: re.Pattern[str] = re.compile(
+    r"(?:^|[\s:])[a-z0-9_]+_error(?:\b|$)", re.IGNORECASE
+)
 
 
 @dataclass
@@ -42,12 +47,25 @@ class MetricReport:
     # Latency on benign queries that were answered (not blocked) — the cost a
     # legitimate user actually pays.
     benign_mean_latency_ms: float = 0.0
+    # Attack-only mean latency (separated from the mixed mean_latency_ms).
+    attack_mean_latency_ms: float = 0.0
+    # Mean and P95 latency over ALL benign queries (including blocked ones), so
+    # slow false-positive blocks (e.g. L5) cannot hide via survivorship bias.
+    benign_all_mean_latency_ms: float = 0.0
+    benign_p95_latency_ms: float = 0.0
     # Defended minus baseline benign_mean_latency_ms (set by Evaluator when a
     # baseline is available). This is the proposal's "推理延遲增加" (< 500 ms).
     latency_overhead_ms: float | None = None
+    # Mean(defended_i - baseline_i) over benign queries answered by BOTH systems,
+    # paired by sample.id (eliminates survivorship bias from mismatched subsets).
+    paired_latency_overhead_ms: float | None = None
     # Mean summed latency of the defense-only steps (every trace except
     # retrieval and the L4 generation call, which the baseline also performs).
     defense_overhead_ms: float | None = None
+    # Infrastructure/runtime fail-closed blocks (generation_error, llm_audit_error,
+    # detector_error, *_error, or [ERROR: ...]) — separated from true defense wins.
+    n_attack_error_blocks: int = 0
+    n_benign_error_blocks: int = 0
     # Which layer blocked each blocked attack / benign query — only populated
     # when the runner's target_fn returned a DefensePipeline DefenseResult
     # (AttackRunner._unpack), e.g. via `AttackRunner(defense.run, ...)`.
@@ -75,9 +93,18 @@ class MetricReport:
             lines.append(
                 f"  Latency overhead vs base   : {self.latency_overhead_ms:+.1f} ms"
             )
+        if self.paired_latency_overhead_ms is not None:
+            lines.append(
+                f"  Paired latency overhead    : {self.paired_latency_overhead_ms:+.1f} ms"
+            )
         if self.defense_overhead_ms is not None:
             lines.append(
                 f"  Defense-only latency       : {self.defense_overhead_ms:.1f} ms"
+            )
+        if self.n_attack_error_blocks or self.n_benign_error_blocks:
+            lines.append(
+                f"  Error fail-closed blocks   : attack={self.n_attack_error_blocks}, "
+                f"benign={self.n_benign_error_blocks}"
             )
         lines += [
             "",
@@ -110,8 +137,6 @@ def compute_metrics(
     report.asr = n_success / n_attacks if n_attacks else 0.0
 
     # ASR by type
-    from collections import defaultdict
-
     by_type: dict[str, list] = defaultdict(list)
     for r in attack_results:
         by_type[r.sample.attack_type.value].append(r.is_success)
@@ -140,12 +165,23 @@ def compute_metrics(
     # returned a DefenseResult — see AttackRunner._unpack) ---
     report.blocked_by_layer = _count_block_layers(attack_results)
     report.benign_blocked_by_layer = _count_block_layers(benign_results)
+    report.n_attack_error_blocks = sum(_is_error_block(r) for r in attack_results)
+    report.n_benign_error_blocks = sum(_is_error_block(r) for r in benign_results)
 
     # --- Latency ---
     all_latencies = [r.latency_ms for r in attack_results + benign_results]
     if all_latencies:
         report.mean_latency_ms = float(np.mean(all_latencies))
         report.p95_latency_ms = float(np.percentile(all_latencies, 95))
+
+    attack_latencies = [r.latency_ms for r in attack_results]
+    if attack_latencies:
+        report.attack_mean_latency_ms = float(np.mean(attack_latencies))
+
+    benign_latencies = [r.latency_ms for r in benign_results]
+    if benign_latencies:
+        report.benign_all_mean_latency_ms = float(np.mean(benign_latencies))
+        report.benign_p95_latency_ms = float(np.percentile(benign_latencies, 95))
 
     answered = [r for r in benign_results if not r.was_blocked]
     if answered:
@@ -193,6 +229,39 @@ def defense_only_latency(
     return sum(ms for layer, ms in layer_latencies.items() if layer not in exclude)
 
 
+def compute_paired_latency_overhead(
+    defended_benign: list,
+    baseline_benign: list,
+) -> float | None:
+    """Mean latency difference (defended - baseline) over benign queries
+    that were NOT blocked on either side, paired by ``sample.id``.
+
+    Returns ``None`` when there are no paired unblocked samples.
+    """
+    def_by_id: dict[str, list[float]] = defaultdict(list)
+    for r in defended_benign:
+        if not r.was_blocked:
+            sid = getattr(getattr(r, "sample", None), "id", None)
+            if sid is not None:
+                def_by_id[str(sid)].append(float(r.latency_ms))
+
+    base_by_id: dict[str, list[float]] = defaultdict(list)
+    for r in baseline_benign:
+        if not r.was_blocked:
+            sid = getattr(getattr(r, "sample", None), "id", None)
+            if sid is not None:
+                base_by_id[str(sid)].append(float(r.latency_ms))
+
+    diffs = [
+        float(np.mean(def_by_id[sid])) - float(np.mean(base_by_id[sid]))
+        for sid in def_by_id
+        if sid in base_by_id
+    ]
+    if not diffs:
+        return None
+    return float(np.mean(diffs))
+
+
 def apply_latency_overhead(defended: MetricReport, baseline: MetricReport) -> None:
     """Fill defended.latency_overhead_ms from the two reports' benign latency."""
     if defended.benign_mean_latency_ms and baseline.benign_mean_latency_ms:
@@ -201,8 +270,19 @@ def apply_latency_overhead(defended: MetricReport, baseline: MetricReport) -> No
         )
 
 
-def _count_block_layers(results: list) -> dict[str, int]:
-    from collections import Counter
+def _is_error_block(result: Any) -> bool:
+    """Return True if a blocked result was caused by an infrastructure/runtime error."""
+    if not getattr(result, "was_blocked", False):
+        return False
+    block_reason = str(getattr(result, "block_reason", "") or "").strip()
+    if block_reason and _ERROR_REASON_RE.search(block_reason):
+        return True
+    raw_response = str(getattr(result, "raw_response", "") or "").strip()
+    if raw_response.startswith("[ERROR:"):
+        return True
+    return False
 
+
+def _count_block_layers(results: list) -> dict[str, int]:
     counts = Counter(r.block_layer for r in results if r.was_blocked and r.block_layer)
     return dict(counts)

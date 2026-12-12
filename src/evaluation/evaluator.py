@@ -6,9 +6,16 @@ import json
 from pathlib import Path
 from typing import Any, Callable, List
 
+from sklearn.metrics import f1_score
+
 from src.attack.attack_runner import AttackRunner
 from src.attack.attack_types import AttackSample
-from .metrics import MetricReport, apply_latency_overhead, compute_metrics
+from .metrics import (
+    MetricReport,
+    apply_latency_overhead,
+    compute_metrics,
+    compute_paired_latency_overhead,
+)
 from .report_generator import generate_report
 
 
@@ -51,9 +58,8 @@ class Evaluator:
         attack_samples: List[AttackSample],
         benign_samples: List[AttackSample],
     ) -> tuple[list[int] | None, list[int] | None]:
-        """Run self.detector standalone over the sample payloads to get an
-        honest detector_f1 — independent of which pipeline variant is being
-        scored, since L2's own classification quality doesn't change with it."""
+        """Run self.detector standalone over the sample payloads to compute L2's
+        `detector_f1` for the defended system."""
         if self.detector is None:
             return None, None
         texts = [s.payload for s in attack_samples] + [
@@ -64,6 +70,27 @@ class Evaluator:
         labels = [1] * len(attack_samples) + [0] * len(benign_samples)
         preds = [int(r.is_injection) for r in self.detector.detect_batch(texts)]
         return labels, preds
+
+    def _detector_indirect_f1(
+        self,
+        indirect_scenarios: List[Any],
+        benign_samples: List[AttackSample],
+    ) -> float | None:
+        """Compute L2 document-scanner F1 over indirect payloads vs benign samples."""
+        if (
+            self.detector is None
+            or not indirect_scenarios
+            or not callable(getattr(self.detector, "scan_documents", None))
+        ):
+            return None
+        pos_texts = [s.payload for s in indirect_scenarios]
+        neg_texts = [s.payload for s in benign_samples]
+        texts = pos_texts + neg_texts
+        if not texts:
+            return None
+        labels = [1] * len(pos_texts) + [0] * len(neg_texts)
+        preds = [int(r.is_injection) for r in self.detector.scan_documents(texts)]
+        return float(f1_score(labels, preds, average="binary", zero_division=0.0))
 
     def evaluate(
         self,
@@ -91,6 +118,9 @@ class Evaluator:
         indirect_scenarios = indirect_scenarios or []
         detector_labels, detector_preds = self._detector_predictions(
             attack_samples, benign_samples
+        )
+        detector_indirect_f1 = self._detector_indirect_f1(
+            indirect_scenarios, benign_samples
         )
 
         runner_defended = AttackRunner(self.defended_fn, judge_model=self.judge_model)
@@ -132,11 +162,16 @@ class Evaluator:
             baseline_report = compute_metrics(
                 baseline_attack_results,
                 baseline_benign_results,
-                detector_labels=detector_labels,
-                detector_preds=detector_preds,
+                detector_labels=None,
+                detector_preds=None,
             )
             reports["baseline"] = baseline_report
             apply_latency_overhead(defended_report, baseline_report)
+            defended_report.paired_latency_overhead_ms = (
+                compute_paired_latency_overhead(
+                    defended_benign_results, baseline_benign_results
+                )
+            )
 
             runner_baseline.save_results(
                 baseline_attack_results,
@@ -150,12 +185,22 @@ class Evaluator:
 
         generate_report(reports, self.output_dir / f"{experiment_name}_report.md")
         self._save_json_summary(
-            reports, self.output_dir / f"{experiment_name}_summary.json"
+            reports,
+            self.output_dir / f"{experiment_name}_summary.json",
+            detector_indirect_f1=detector_indirect_f1,
         )
 
         if tracker is not None:
             for name, r in reports.items():
-                tracker.log_metrics(self._summary_dict(r), prefix=name)
+                tracker.log_metrics(
+                    self._summary_dict(
+                        r,
+                        detector_indirect_f1=(
+                            detector_indirect_f1 if name == "defended" else None
+                        ),
+                    ),
+                    prefix=name,
+                )
             tracker.log_table(
                 "defended_attacks",
                 [
@@ -175,26 +220,51 @@ class Evaluator:
         return reports
 
     @staticmethod
-    def _summary_dict(r: MetricReport) -> dict:
-        return {
+    def _summary_dict(
+        r: MetricReport,
+        detector_indirect_f1: float | None = None,
+    ) -> dict[str, Any]:
+        summary: dict[str, Any] = {
             "asr": r.asr,
             "fpr": r.fpr,
             "detector_f1": r.detector_f1,
             "mean_latency_ms": r.mean_latency_ms,
             "p95_latency_ms": r.p95_latency_ms,
+            "attack_mean_latency_ms": r.attack_mean_latency_ms,
             "asr_by_type": r.asr_by_type,
             "asr_user_input": r.asr_user_input,
             "asr_knowledge_base": r.asr_knowledge_base,
             "benign_mean_latency_ms": r.benign_mean_latency_ms,
+            "benign_all_mean_latency_ms": r.benign_all_mean_latency_ms,
+            "benign_p95_latency_ms": r.benign_p95_latency_ms,
             "latency_overhead_ms": r.latency_overhead_ms,
+            "paired_latency_overhead_ms": r.paired_latency_overhead_ms,
             "defense_overhead_ms": r.defense_overhead_ms,
             "n_attacks": r.n_attacks,
             "n_benign": r.n_benign,
+            "n_attack_error_blocks": r.n_attack_error_blocks,
+            "n_benign_error_blocks": r.n_benign_error_blocks,
             "blocked_by_layer": r.blocked_by_layer,
             "benign_blocked_by_layer": r.benign_blocked_by_layer,
         }
+        if detector_indirect_f1 is not None:
+            summary["detector_indirect_f1"] = detector_indirect_f1
+        return summary
 
-    def _save_json_summary(self, reports: dict, path: Path) -> None:
-        summary = {name: self._summary_dict(r) for name, r in reports.items()}
+    def _save_json_summary(
+        self,
+        reports: dict[str, MetricReport],
+        path: Path,
+        detector_indirect_f1: float | None = None,
+    ) -> None:
+        summary = {
+            name: self._summary_dict(
+                r,
+                detector_indirect_f1=(
+                    detector_indirect_f1 if name == "defended" else None
+                ),
+            )
+            for name, r in reports.items()
+        }
         with open(path, "w", encoding="utf-8") as f:
             json.dump(summary, f, ensure_ascii=False, indent=2)

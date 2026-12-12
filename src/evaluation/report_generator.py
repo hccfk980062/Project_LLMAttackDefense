@@ -63,8 +63,20 @@ def generate_report(
     )
     lines.append(
         row(
+            "Benign latency — all queries (ms)",
+            [f"{r.benign_all_mean_latency_ms:.1f}" for r in reports.values()],
+        )
+    )
+    lines.append(
+        row(
             "Latency overhead vs baseline (ms) ↓",
             [_ms(r.latency_overhead_ms) for r in reports.values()],
+        )
+    )
+    lines.append(
+        row(
+            "Paired latency overhead vs baseline (ms) ↓",
+            [_ms(r.paired_latency_overhead_ms) for r in reports.values()],
         )
     )
     lines.append(
@@ -198,5 +210,10 @@ def _target_section(
         + " The in-distribution detector F1 is not a generalisation measure; the target is judged on the "
         "held-out rows, read from the deployed checkpoint's metrics.json (single training seed — "
         "ProjectOverview.txt reports the 3-seed mean).",
+        "",
+        "> **In-distribution ASR 說明：** 若本次執行使用 `--attack-set generated` 或 "
+        "`--attack-set chinese`，使用者輸入攻擊樣本與 L2 訓練集同源（in-distribution），"
+        "跨分布防禦成效應以保留集間接注入（`ASR — knowledge-base (indirect)`）與 "
+        "OOD 指標（`ood_doc`、`ood`）判讀。",
     ]
     return lines

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 import logging
+import math
 import re
 from typing import Any
 
@@ -34,14 +35,24 @@ class DefenseError(RuntimeError):
 def compile_patterns(
     patterns: Iterable[str],
     logger: logging.Logger | None = None,
+    *,
+    strict: bool = False,
 ) -> list[re.Pattern[str]]:
-    """Compile regex patterns with IGNORECASE|MULTILINE, skipping invalid ones."""
+    """Compile regex patterns with IGNORECASE|MULTILINE.
+
+    When ``strict`` is False (default), invalid patterns are logged as warnings
+    and skipped. When ``strict`` is True, invalid patterns raise DefenseError.
+    """
     active_logger = logger or _logger
     compiled: list[re.Pattern[str]] = []
     for raw_pattern in patterns:
         try:
             compiled.append(re.compile(raw_pattern, re.IGNORECASE | re.MULTILINE))
         except re.error as exc:
+            if strict:
+                raise DefenseError(
+                    f"Invalid regex pattern {raw_pattern!r}: {exc}"
+                ) from exc
             active_logger.warning(
                 "Skipping invalid regex pattern %r: %s", raw_pattern, exc
             )
@@ -67,16 +78,23 @@ def build_chat_model(
     temperature: float = 0.0,
     max_tokens: int | None = None,
     json_mode: bool = False,
+    timeout: float | None = None,
 ) -> Any:
     """Instantiate a LangChain chat model for a supported provider."""
     if provider not in SUPPORTED_LLM_PROVIDERS:
         raise ValueError(
             f"Unsupported LLM provider {provider!r}; expected one of {SUPPORTED_LLM_PROVIDERS}"
         )
+    if timeout is not None and (
+        isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0
+    ):
+        raise ValueError(f"timeout must be a positive finite number, got {timeout!r}")
 
     kwargs: dict[str, Any] = {"temperature": temperature}
     if max_tokens is not None:
         kwargs["max_tokens"] = max_tokens
+    if timeout is not None:
+        kwargs["timeout"] = timeout
 
     if provider == "anthropic":
         return ChatAnthropic(model=model, **kwargs)

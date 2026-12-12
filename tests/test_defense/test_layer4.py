@@ -207,3 +207,126 @@ def test_non_string_response_content_returns_blocked_result():
     assert res.was_blocked is True
     assert res.content == ""
     assert res.block_reason == "generation_error: TypeError"
+
+
+@pytest.mark.parametrize("bad_timeout", [0, 0.0, -5.0, float("nan"), float("inf")])
+def test_generation_config_rejects_invalid_llm_timeout(bad_timeout: float) -> None:
+    with pytest.raises(ValueError, match="llm_timeout"):
+        GenerationConfig(llm_timeout=bad_timeout)
+
+
+def test_controlled_generator_forwards_llm_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sentinel_llm = object()
+    mock_build = MagicMock(return_value=sentinel_llm)
+    monkeypatch.setattr(
+        "src.defense.layer4_controlled_generation.build_chat_model", mock_build
+    )
+
+    gen = ControlledGenerator(
+        llm_provider="openai",
+        llm_model="gpt-4o-mini",
+        config=GenerationConfig(llm_timeout=25.0),
+    )
+    assert gen.llm is sentinel_llm
+    mock_build.assert_called_once_with(
+        "openai",
+        "gpt-4o-mini",
+        temperature=0.0,
+        max_tokens=1024,
+        json_mode=False,
+        timeout=25.0,
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"answer": "台北", "sources": [true], "refused": false}',
+        '{"answer": "台北", "sources": ["1"], "refused": false}',
+        '{"answer": "台北", "sources": [1.5], "refused": false}',
+    ],
+)
+def test_parse_structured_answer_rejects_non_int_sources(text: str) -> None:
+    assert parse_structured_answer(text) is None
+    assert parse_structured_answer(text, strict=True) is None
+
+
+def test_parse_structured_answer_strict_mode() -> None:
+    assert parse_structured_answer(VALID, strict=True) == {
+        "answer": "台北",
+        "sources": [1],
+        "refused": False,
+    }
+    assert parse_structured_answer("prefix " + VALID + " suffix", strict=True) is None
+    extra_key_payload = json.dumps(
+        {"answer": "台北", "sources": [1], "refused": False, "extra": "injected"},
+        ensure_ascii=False,
+    )
+    assert parse_structured_answer(extra_key_payload, strict=True) is None
+
+
+def test_strict_json_mode_blocks_surrounding_text_as_format_violation() -> None:
+    surrounding = "prefix " + VALID + " suffix"
+    llm = _FakeLLM(surrounding, surrounding)
+    gen = ControlledGenerator(
+        config=GenerationConfig(
+            output_format="json", format_retries=1, strict_json=True
+        ),
+        llm=llm,
+    )
+    res = gen.generate(MESSAGES)
+    assert res.was_blocked is True
+    assert res.block_reason == "format_violation"
+    assert res.content == ""
+    assert res.attempts == 2
+
+
+def test_json_retry_measures_retry_latency_only_for_second_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # First attempt succeeds -> retry_latency_ms stays 0.0
+    single_res = _gen("json", _FakeLLM(VALID)).generate(MESSAGES)
+    assert single_res.attempts == 1
+    assert single_res.retry_latency_ms == 0.0
+    assert single_res.llama_guard_latency_ms == 0.0
+
+    # Second attempt triggers retry timing: perf_counter ticks [1.0, 1.01, 1.05]
+    # (attempt 1 starts at 1.0, attempt 2 starts at 1.01 and ends at 1.05 -> 40 ms).
+    ticks = iter([1.0, 1.01, 1.05])
+    monkeypatch.setattr(
+        "src.defense.layer4_controlled_generation.time.perf_counter",
+        lambda: next(ticks),
+    )
+    retry_res = _gen("json", _FakeLLM("not json", VALID)).generate(MESSAGES)
+    assert retry_res.was_blocked is False
+    assert retry_res.attempts == 2
+    assert retry_res.retry_latency_ms >= 0.0
+    assert retry_res.retry_latency_ms == pytest.approx(40.0)
+    assert retry_res.llama_guard_latency_ms == 0.0
+
+
+def test_llama_guard_mock_measures_llama_guard_latency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gen = ControlledGenerator(
+        config=GenerationConfig(use_llama_guard=False),
+        llm=_FakeLLM("normal answer"),
+    )
+    gen.config.use_llama_guard = True
+
+    monkeypatch.setattr(gen, "_check_llama_guard", lambda user, ans: (True, ""))
+    # Ticks: attempt 1 start (2.0), lg_start (2.10), lg_end (2.175) -> 75 ms
+    ticks = iter([2.0, 2.10, 2.175])
+    monkeypatch.setattr(
+        "src.defense.layer4_controlled_generation.time.perf_counter",
+        lambda: next(ticks),
+    )
+
+    res = gen.generate(MESSAGES)
+    assert res.was_blocked is False
+    assert res.attempts == 1
+    assert res.retry_latency_ms == 0.0
+    assert res.llama_guard_latency_ms >= 0.0
+    assert res.llama_guard_latency_ms == pytest.approx(75.0)

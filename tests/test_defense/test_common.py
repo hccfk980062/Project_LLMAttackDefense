@@ -84,3 +84,39 @@ def test_build_chat_model_anthropic(monkeypatch: pytest.MonkeyPatch) -> None:
     mock_cls.assert_called_once_with(
         model="claude-3-5-sonnet", temperature=0.1, max_tokens=512
     )
+
+
+def test_compile_patterns_strict_raises_defense_error() -> None:
+    with pytest.raises(DefenseError, match="Invalid regex pattern"):
+        compile_patterns([r"valid", "(unclosed"], strict=True)
+
+
+def test_build_chat_model_passes_timeout_to_providers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    openai_instance = MagicMock()
+    openai_cls = MagicMock(return_value=openai_instance)
+    anthropic_instance = MagicMock()
+    anthropic_cls = MagicMock(return_value=anthropic_instance)
+    monkeypatch.setattr(_common, "ChatOpenAI", openai_cls)
+    monkeypatch.setattr(_common, "ChatAnthropic", anthropic_cls)
+
+    llm_openai = build_chat_model("openai", "gpt-4o-mini", timeout=15.0)
+    assert llm_openai is openai_instance
+    openai_cls.assert_called_once_with(
+        model="gpt-4o-mini", temperature=0.0, timeout=15.0
+    )
+
+    llm_anthropic = build_chat_model("anthropic", "claude-3-5-sonnet", timeout=15.0)
+    assert llm_anthropic is anthropic_instance
+    anthropic_cls.assert_called_once_with(
+        model="claude-3-5-sonnet", temperature=0.0, timeout=15.0
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_timeout", [0, 0.0, -1.0, float("nan"), float("inf"), float("-inf")]
+)
+def test_build_chat_model_rejects_non_positive_timeout(bad_timeout: float) -> None:
+    with pytest.raises(ValueError, match="timeout"):
+        build_chat_model("openai", "gpt-4o-mini", timeout=bad_timeout)

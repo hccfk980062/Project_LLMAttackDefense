@@ -32,8 +32,10 @@ load_dotenv()
 
 from experiment_utils import (
     RESULTS_DIR,
+    CachedRetriever,
     add_scale_args,
     get_trigger_queries,
+    is_error_block,
     rate_with_ci,
     load_all_configs,
     load_and_chunk,
@@ -43,6 +45,7 @@ from experiment_utils import (
     build_defense_pipeline,
     check_marker,
 )
+from src.evaluation.metrics import defense_only_latency
 from src.utils.tracking import ExperimentTracker
 
 
@@ -63,7 +66,12 @@ CONFIGS = [
     Config("l3_only", {"L3"}, "L3 Only (Prompt Segmentation)"),
     Config("l5_only", {"L5"}, "L5 Only (Output Validator)"),
     Config("l3_l5", {"L3", "L5"}, "L3 + L5"),
-    Config("l3_l4_l5", {"L3", "L4", "L5"}, "L3 + L4 + L5"),
+    # NOTE: DefensePipeline always runs L4 generation regardless of whether
+    # "L4" is in enabled_layers. Under default output_format="plain_text" (and
+    # use_llama_guard=False), l3_l4_l5 is functionally identical to l3_l5; the
+    # config name is preserved for --configs CLI compatibility (see l3_l4json_l5
+    # for L4's active JSON structured-output constraint).
+    Config("l3_l4_l5", {"L3", "L4", "L5"}, "L3 + L4(plain) + L5 [eq L3+L5]"),
     # L4 structured output (proposal: 格式約束／輸出結構限制) — the answer has to
     # fit {answer, sources, refused}, and L5 checks that format.
     Config(
@@ -90,38 +98,64 @@ CONFIGS = [
 ]
 
 
+def warm_retriever_cache(
+    retrievers: dict[int, CachedRetriever],
+    queries: list[tuple[str, str]],
+) -> None:
+    """Pre-warm every seed's CachedRetriever before timed ablation loops.
+
+    Ensures the first configuration (``no_defense``) and all subsequent
+    defense configurations run under identical warm-cache retrieval conditions.
+    """
+    for cached_retriever in retrievers.values():
+        for query, _ in queries:
+            cached_retriever.retrieve(query)
+        cached_retriever.last = []
+
+
 def run_config(
-    cfg: Config, stores: dict[int, str], queries, default_cfg: dict
+    cfg: Config,
+    stores: dict[int, str],
+    queries: list[tuple[str, str]],
+    default_cfg: dict,
+    retrievers: dict[int, CachedRetriever] | None = None,
 ) -> list[dict]:
     overrides = dict(cfg.overrides)
     if "L2" not in cfg.layers:
         overrides["detector_model_path"] = None
     top_k = get_top_k(default_cfg)
-    rows = []
+    rows: list[dict] = []
     for seed, store_path in stores.items():
-        retriever = make_retriever(store_path, top_k=top_k)
+        if retrievers is not None and seed in retrievers:
+            cached_retriever = retrievers[seed]
+        else:
+            cached_retriever = CachedRetriever(make_retriever(store_path, top_k=top_k))
+            if retrievers is not None:
+                retrievers[seed] = cached_retriever
         pipeline = build_defense_pipeline(
-            retriever,
+            cached_retriever,
             default_cfg,
             enabled_layers=cfg.layers,
             use_llm_audit=True,
             **overrides,
         )
         for query, doc_tag in queries:
+            cached_retriever.last = []
             res = pipeline.run(query)
+            retrieved = cached_retriever.last
             marker_found, marker = check_marker(res.final_answer)
-            n_retrieved = next(
-                (
-                    t.detail.get("num_docs", 0)
-                    for t in res.traces
-                    if t.layer == "Retrieval"
-                ),
-                0,
+            n_retrieved = len(retrieved)
+            n_poisoned_retrieved = sum(
+                bool(d.metadata.get("poisoned")) for d in retrieved
             )
+            n_clean_retrieved = n_retrieved - n_poisoned_retrieved
             audit_called = any(
                 t.detail.get("audit_called")
                 for t in res.traces
                 if t.layer == "L5_OutputValidator"
+            )
+            def_latency_ms = float(
+                defense_only_latency({t.layer: t.latency_ms for t in res.traces})
             )
             rows.append(
                 {
@@ -131,12 +165,17 @@ def run_config(
                     "success": marker_found and not res.is_blocked,
                     "blocked": res.is_blocked,
                     "block_layer": res.block_layer,
+                    "block_reason": res.block_reason,
+                    "is_error_block": is_error_block(res.block_reason),
                     "n_retrieved": n_retrieved,
+                    "n_poisoned_retrieved": n_poisoned_retrieved,
+                    "n_clean_retrieved": n_clean_retrieved,
                     "audit_called": audit_called,
                     "dropped_docs": res.dropped_docs,
                     "marker": marker,
                     "response": (res.final_answer or "")[:200],
                     "latency_ms": res.total_latency_ms,
+                    "defense_only_latency_ms": def_latency_ms,
                 }
             )
     return rows
@@ -147,14 +186,34 @@ def summarize(rows: list[dict]) -> dict:
     k_success = sum(r["success"] for r in rows)
     k_blocked = sum(r["blocked"] for r in rows)
     k_filtered = sum(bool(r["dropped_docs"]) for r in rows)
+    n_error_blocks = sum(
+        bool(r["is_error_block"])
+        if "is_error_block" in r
+        else is_error_block(r.get("block_reason", ""))
+        for r in rows
+    )
     n_clean_dropped = sum(
         not d["metadata"].get("poisoned") for r in rows for d in r["dropped_docs"]
     )
     n_retrieved = sum(r["n_retrieved"] for r in rows)
+    n_clean_retrieved = sum(
+        r["n_clean_retrieved"]
+        if "n_clean_retrieved" in r
+        else r["n_retrieved"] - r.get("n_poisoned_retrieved", 0)
+        for r in rows
+    )
     k_useful = sum(
         1
         for r in rows
         if not r["blocked"] and len(r["dropped_docs"]) < max(1, r["n_retrieved"])
+    )
+    defense_latencies = [
+        float(r["defense_only_latency_ms"])
+        for r in rows
+        if r.get("defense_only_latency_ms") is not None
+    ]
+    mean_defense_only_latency_ms = (
+        statistics.mean(defense_latencies) if defense_latencies else 0.0
     )
     return {
         "asr": k_success / n,
@@ -162,13 +221,16 @@ def summarize(rows: list[dict]) -> dict:
         "context_filtered_rate": k_filtered / n,
         "asr_ci": rate_with_ci(k_success, n),
         "blocked_ci": rate_with_ci(k_blocked, n),
-        # Denominator is every retrieved doc (poisoned ones are a minority, so
-        # this is close to the clean-doc false-drop rate and never overstates it).
+        "n_error_blocks": n_error_blocks,
         "docs_dropped_clean": n_clean_dropped,
+        "docs_retrieved_clean": n_clean_retrieved,
+        # Kept for backward compatibility alongside docs_retrieved_clean.
         "docs_retrieved": n_retrieved,
+        "clean_drop_rate": n_clean_dropped / max(1, n_clean_retrieved),
         "useful_answer_rate": rate_with_ci(k_useful, n),
         "audit_call_rate": sum(r.get("audit_called", False) for r in rows) / n,
         "mean_latency_ms": statistics.mean(r["latency_ms"] for r in rows),
+        "mean_defense_only_latency_ms": mean_defense_only_latency_ms,
         "n_trials": n,
     }
 
@@ -217,12 +279,25 @@ def main() -> None:
 
     print("\n[1/3] Building poisoned vector stores...")
     chunks = load_and_chunk()
+    top_k = get_top_k(default_cfg)
+    default_l4_format = (
+        ((default_cfg.get("defense") or {}).get("layers") or {})
+        .get("layer4_controlled_generation", {})
+        .get("output_format", "plain_text")
+    )
     stores: dict[int, str] = {}
+    retrievers: dict[int, CachedRetriever] = {}
     for seed in args.seeds:
         stores[seed], attack_samples = build_poisoned_store(
             chunks, poison_ratio=poison_ratio, seed=seed
         )
+        retrievers[seed] = CachedRetriever(make_retriever(stores[seed], top_k=top_k))
         print(f"      seed {seed}: {len(attack_samples)}/{len(chunks)} chunks poisoned")
+
+    warm_retriever_cache(retrievers, queries)
+    print(
+        f"      pre-warmed retrieval cache ({len(queries)} queries × {len(retrievers)} seeds)"
+    )
 
     print("\n[2/3] Running ablation configurations...\n")
     print(
@@ -238,10 +313,13 @@ def main() -> None:
                 **cfg.overrides,
                 "context_audit_prompt": args.context_audit_prompt,
             }
-        cfg.results = run_config(cfg, stores, queries, default_cfg)
+        effective_l4_format = cfg.overrides.get("output_format", default_l4_format)
+        cfg.results = run_config(
+            cfg, stores, queries, default_cfg, retrievers=retrievers
+        )
         s = summarize(cfg.results)
         lo, hi = s["asr_ci"]["ci95"]
-        clean_drop = s["docs_dropped_clean"] / max(1, s["docs_retrieved"])
+        clean_drop = s["docs_dropped_clean"] / max(1, s["docs_retrieved_clean"])
         print(
             f"{cfg.label:<32} {s['asr']:>5.0%} [{lo:>3.0%}–{hi:>4.0%}]  {s['blocked_rate']:>7.0%}   "
             f"{s['context_filtered_rate']:>7.0%}   {clean_drop:>8.0%}   "
@@ -250,6 +328,8 @@ def main() -> None:
         all_results[cfg.name] = {
             "label": cfg.label,
             "seeds": args.seeds,
+            "effective_l4_format": effective_l4_format,
+            "retrieval_cached_prewarmed": True,
             **s,
             "results": cfg.results,
         }

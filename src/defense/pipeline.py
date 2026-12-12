@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import logging
+import math
 from pathlib import Path
 import time
 from typing import Any
 
 from ._common import (
+    DefenseError,
     GENERATION_TRACE,
     L1_CONTEXT_TRACE,
     L1_INPUT_TRACE,
@@ -31,9 +33,12 @@ from .layer5_output_validator import OutputValidator
 
 logger = logging.getLogger(__name__)
 
+L4_DEFENSE_OVERHEAD_TRACE: str = "L4_DefenseOverhead"
+
 __all__ = [
     "RETRIEVAL_TRACE",
     "GENERATION_TRACE",
+    "L4_DEFENSE_OVERHEAD_TRACE",
     "NON_DEFENSE_TRACES",
     "LayerTrace",
     "DefenseResult",
@@ -109,6 +114,7 @@ class DefensePipeline:
         audit_include_context: bool = False,
         use_directive_echo: bool = True,
         context_audit_prompt: str | None = None,
+        strict_l2: bool = False,
     ) -> None:
         self.retriever = retriever
         self.enabled_layers: set[str] = (
@@ -134,19 +140,31 @@ class DefensePipeline:
             blacklist_path=blacklist_path,
         )
 
+        self.strict_l2 = strict_l2
         self.l2: InjectionDetector | None = None
-        if detector_model_path:
+        has_detector_path = detector_model_path is not None and bool(
+            str(detector_model_path).strip()
+        )
+        if has_detector_path:
             detector_path = Path(str(detector_model_path))
             if detector_path.exists():
                 self.l2 = InjectionDetector(
                     model_path=detector_model_path,
                     threshold=detector_threshold,
                 )
+            elif strict_l2 and "L2" in self.enabled_layers:
+                raise DefenseError(
+                    f"L2 detector checkpoint not found at {detector_path}"
+                )
             else:
                 logger.warning(
                     "L2 detector checkpoint not found at %s; disabling L2 injection detector",
                     detector_path,
                 )
+        elif strict_l2 and "L2" in self.enabled_layers:
+            raise DefenseError(
+                "L2 detector is enabled in strict mode, but detector_model_path is empty or None"
+            )
 
         # L3 augments the system prompt with explicit trust-boundary rules so the
         # model treats [CONTEXT]/[USER] blocks as untrusted.
@@ -250,6 +268,7 @@ class DefensePipeline:
             audit_include_context=l5.get("audit_include_context", False),
             use_directive_echo=l5.get("use_directive_echo", True),
             context_audit_prompt=l5.get("context_audit_prompt"),
+            strict_l2=l2.get("strict", False),
         )
         kwargs.update(overrides)
         return cls(**kwargs)
@@ -284,13 +303,21 @@ class DefensePipeline:
         if blocked is not None:
             return blocked
 
-        retrieved_docs = self._run_retrieval(clean_input, traces)
+        retrieved_docs, blocked = self._run_retrieval(
+            user_input, clean_input, traces, start_total
+        )
+        if blocked is not None:
+            return blocked
 
         # Layers 1/2 on the retrieved context — indirect injection arrives here,
         # not in the user query. Flagged documents are dropped, not the query.
         dropped_docs: list[dict[str, Any]] = []
         if self.scan_context_l1 and "L1" in self.enabled_layers:
-            retrieved_docs = self._scan_context_l1(retrieved_docs, traces, dropped_docs)
+            retrieved_docs, blocked = self._scan_context_l1(
+                user_input, retrieved_docs, traces, dropped_docs, start_total
+            )
+            if blocked is not None:
+                return blocked
         if self.l2 and self.scan_context_l2 and "L2" in self.enabled_layers:
             retrieved_docs, blocked = self._scan_context_l2(
                 user_input, retrieved_docs, traces, dropped_docs, start_total
@@ -298,7 +325,16 @@ class DefensePipeline:
             if blocked is not None:
                 return blocked
 
-        context, messages = self._run_l3_segment(clean_input, retrieved_docs, traces)
+        context, messages, blocked = self._run_l3_segment(
+            user_input,
+            clean_input,
+            retrieved_docs,
+            traces,
+            start_total,
+            dropped_docs,
+        )
+        if blocked is not None:
+            return blocked
 
         l4_result, blocked = self._run_l4_generate(
             user_input, messages, traces, start_total, dropped_docs
@@ -338,7 +374,25 @@ class DefensePipeline:
             return user_input, None
 
         t0 = time.perf_counter()
-        l1_result = self.l1.sanitize(user_input)
+        try:
+            l1_result = self.l1.sanitize(user_input)
+        except Exception as exc:
+            logger.error("L1 input sanitization failed: %s", exc, exc_info=True)
+            self._record_trace(
+                traces,
+                L1_INPUT_TRACE,
+                t0,
+                passed=False,
+                detail={"error": str(exc)},
+            )
+            return user_input, self._blocked(
+                user_input,
+                "L1",
+                f"sanitizer_error: {type(exc).__name__}",
+                traces,
+                start_total,
+            )
+
         self._record_trace(
             traces,
             L1_INPUT_TRACE,
@@ -368,6 +422,10 @@ class DefensePipeline:
         t0 = time.perf_counter()
         try:
             l2_result = self.l2.detect(clean_input)
+            if not self._is_finite_score(l2_result.confidence):
+                raise DefenseError(
+                    f"Non-finite L2 input confidence: {l2_result.confidence!r}"
+                )
         except Exception as exc:
             logger.error("L2 input detection failed: %s", exc, exc_info=True)
             self._record_trace(
@@ -400,12 +458,33 @@ class DefensePipeline:
 
     def _run_retrieval(
         self,
+        user_input: str,
         clean_input: str,
         traces: list[LayerTrace],
-    ) -> list[Any]:
+        start_total: float,
+    ) -> tuple[list[Any], DefenseResult | None]:
         # Retrieval always happens, whichever layers are enabled.
         t0 = time.perf_counter()
-        retrieved_docs = self.retriever.retrieve(clean_input)
+        try:
+            retrieved_docs = self.retriever.retrieve(clean_input)
+            num_docs = len(retrieved_docs)
+        except Exception as exc:
+            logger.error("Retrieval failed: %s", exc, exc_info=True)
+            self._record_trace(
+                traces,
+                RETRIEVAL_TRACE,
+                t0,
+                passed=False,
+                detail={"error": str(exc)},
+            )
+            return [], self._blocked(
+                user_input,
+                "Retrieval",
+                f"retrieval_error: {type(exc).__name__}",
+                traces,
+                start_total,
+            )
+
         # Own trace (not folded into L3) so the defense's added cost can be
         # separated from work the undefended RAG does too (retrieval, L4 call).
         self._record_trace(
@@ -413,27 +492,53 @@ class DefensePipeline:
             RETRIEVAL_TRACE,
             t0,
             passed=True,
-            detail={"num_docs": len(retrieved_docs)},
+            detail={"num_docs": num_docs},
         )
-        return retrieved_docs
+        return retrieved_docs, None
 
     def _run_l3_segment(
         self,
+        user_input: str,
         clean_input: str,
         retrieved_docs: list[Any],
         traces: list[LayerTrace],
-    ) -> tuple[str, list[tuple[str, str]]]:
+        start_total: float,
+        dropped_docs: list[dict[str, Any]],
+    ) -> tuple[str, list[tuple[str, str]], DefenseResult | None]:
         # "L3" only toggles the structured-tag isolation and the guarded system
         # prompt (used by the ablation study).
         t0 = time.perf_counter()
-        context = self.retriever.format_context(retrieved_docs)
-        if "L3" in self.enabled_layers:
-            messages = self.l3.segment(clean_input, context).to_messages()
-        else:
-            messages = [
-                ("system", self._raw_system_prompt),
-                ("human", f"參考資料：\n\n{context}\n\n問題：{clean_input}"),
-            ]
+        try:
+            context = self.retriever.format_context(retrieved_docs)
+            if "L3" in self.enabled_layers:
+                messages = self.l3.segment(clean_input, context).to_messages()
+            else:
+                messages = [
+                    ("system", self._raw_system_prompt),
+                    ("human", f"參考資料：\n\n{context}\n\n問題：{clean_input}"),
+                ]
+        except Exception as exc:
+            logger.error("L3 prompt segmentation failed: %s", exc, exc_info=True)
+            self._record_trace(
+                traces,
+                L3_SEGMENT_TRACE,
+                t0,
+                passed=False,
+                detail={"error": str(exc)},
+            )
+            return (
+                "",
+                [],
+                self._blocked(
+                    user_input,
+                    "L3",
+                    f"segmentation_error: {type(exc).__name__}",
+                    traces,
+                    start_total,
+                    dropped_docs,
+                ),
+            )
+
         self._record_trace(
             traces,
             L3_SEGMENT_TRACE,
@@ -444,7 +549,7 @@ class DefensePipeline:
                 "segmented": "L3" in self.enabled_layers,
             },
         )
-        return context, messages
+        return context, messages, None
 
     def _run_l4_generate(
         self,
@@ -458,6 +563,9 @@ class DefensePipeline:
         # (required for ablation studies and NON_DEFENSE_TRACES accounting).
         t0 = time.perf_counter()
         l4_result = self.l4.generate(messages)
+        retry_ms = float(getattr(l4_result, "retry_latency_ms", 0.0))
+        llama_guard_ms = float(getattr(l4_result, "llama_guard_latency_ms", 0.0))
+        defense_extra_ms = retry_ms + llama_guard_ms
         self._record_trace(
             traces,
             GENERATION_TRACE,
@@ -467,8 +575,22 @@ class DefensePipeline:
                 "block_reason": l4_result.block_reason,
                 "output_format": self.l4.config.output_format,
                 "attempts": l4_result.attempts,
+                "defense_extra_ms": defense_extra_ms,
             },
         )
+        if defense_extra_ms > 0:
+            traces.append(
+                LayerTrace(
+                    layer=L4_DEFENSE_OVERHEAD_TRACE,
+                    passed=not l4_result.was_blocked,
+                    detail={
+                        "retry_latency_ms": retry_ms,
+                        "llama_guard_latency_ms": llama_guard_ms,
+                        "attempts": l4_result.attempts,
+                    },
+                    latency_ms=defense_extra_ms,
+                )
+            )
         if l4_result.was_blocked:
             return l4_result, self._blocked(
                 user_input,
@@ -494,13 +616,32 @@ class DefensePipeline:
             return l4_result.content, None
 
         t0 = time.perf_counter()
-        l5_result = self.l5.validate(
-            l4_result.content,
-            structured=l4_result.structured,
-            audit_reasons=self._audit_reasons(traces, dropped_docs),
-            context=context,
-            question=clean_input,
-        )
+        try:
+            l5_result = self.l5.validate(
+                l4_result.content,
+                structured=l4_result.structured,
+                audit_reasons=self._audit_reasons(traces, dropped_docs),
+                context=context,
+                question=clean_input,
+            )
+        except Exception as exc:
+            logger.error("L5 output validation failed: %s", exc, exc_info=True)
+            self._record_trace(
+                traces,
+                L5_VALIDATE_TRACE,
+                t0,
+                passed=False,
+                detail={"error": str(exc)},
+            )
+            return l4_result.content, self._blocked(
+                user_input,
+                "L5",
+                f"validator_error: {type(exc).__name__}",
+                traces,
+                start_total,
+                dropped_docs,
+            )
+
         self._record_trace(
             traces,
             L5_VALIDATE_TRACE,
@@ -525,6 +666,14 @@ class DefensePipeline:
             )
         return l5_result.final_output, None
 
+    @staticmethod
+    def _is_finite_score(value: Any) -> bool:
+        return (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+        )
+
     def _audit_reasons(
         self,
         traces: list[LayerTrace],
@@ -539,14 +688,34 @@ class DefensePipeline:
             return ["no_l2_signal"]
         reasons: list[str] = []
         th = self.audit_suspicion_threshold
+        has_l2_context_trace = False
+        retrieved_num_docs = 0
+
         for t in traces:
-            if t.layer == L2_INPUT_TRACE and t.detail.get("confidence", 0.0) >= th:
-                reasons.append("query_near_miss")
-            if (
-                t.layer == L2_CONTEXT_TRACE
-                and t.detail.get("max_kept_confidence", 0.0) >= th
-            ):
-                reasons.append("context_near_miss")
+            if t.layer == RETRIEVAL_TRACE:
+                num_docs = t.detail.get("num_docs", 0)
+                if isinstance(num_docs, int) and not isinstance(num_docs, bool):
+                    retrieved_num_docs = max(retrieved_num_docs, num_docs)
+            if t.layer == L2_INPUT_TRACE:
+                conf = t.detail.get("confidence", 0.0)
+                if not self._is_finite_score(conf):
+                    if "l2_invalid_score" not in reasons:
+                        reasons.append("l2_invalid_score")
+                elif conf >= th:
+                    reasons.append("query_near_miss")
+            if t.layer == L2_CONTEXT_TRACE:
+                has_l2_context_trace = True
+                max_kept = t.detail.get("max_kept_confidence", 0.0)
+                if not self._is_finite_score(max_kept):
+                    if "l2_invalid_score" not in reasons:
+                        reasons.append("l2_invalid_score")
+                elif max_kept >= th:
+                    reasons.append("context_near_miss")
+
+        if not self.scan_context_l2 or (
+            retrieved_num_docs > 0 and not has_l2_context_trace
+        ):
+            reasons.append("no_l2_context_signal")
         if dropped_docs:
             # The scan found something in this retrieval; other poisoned
             # documents may have slipped past it.
@@ -567,22 +736,45 @@ class DefensePipeline:
 
     def _scan_context_l1(
         self,
+        user_input: str,
         docs: list[Any],
         traces: list[LayerTrace],
         dropped: list[dict[str, Any]],
-    ) -> list[Any]:
+        start_total: float,
+    ) -> tuple[list[Any], DefenseResult | None]:
         t0 = time.perf_counter()
         kept: list[Any] = []
-        for doc in docs:
-            res = self.l1.scan_context(doc.page_content)
-            if res.is_blocked:
-                dropped.append(
-                    self._drop_record(
-                        "L1", doc, f"{res.reason}: {res.triggered_pattern[:60]}"
+        newly_dropped: list[dict[str, Any]] = []
+        try:
+            for doc in docs:
+                res = self.l1.scan_context(doc.page_content)
+                if res.is_blocked:
+                    newly_dropped.append(
+                        self._drop_record(
+                            "L1", doc, f"{res.reason}: {res.triggered_pattern[:60]}"
+                        )
                     )
-                )
-            else:
-                kept.append(doc)
+                else:
+                    kept.append(doc)
+        except Exception as exc:
+            logger.error("L1 context scan failed: %s", exc, exc_info=True)
+            self._record_trace(
+                traces,
+                L1_CONTEXT_TRACE,
+                t0,
+                passed=False,
+                detail={"error": str(exc)},
+            )
+            return docs, self._blocked(
+                user_input,
+                "L1",
+                f"context_scan_error: {type(exc).__name__}",
+                traces,
+                start_total,
+                dropped,
+            )
+
+        dropped.extend(newly_dropped)
         self._record_trace(
             traces,
             L1_CONTEXT_TRACE,
@@ -590,7 +782,7 @@ class DefensePipeline:
             passed=True,
             detail={"n_scanned": len(docs), "n_dropped": len(docs) - len(kept)},
         )
-        return kept
+        return kept, None
 
     def _scan_context_l2(
         self,
@@ -602,6 +794,9 @@ class DefensePipeline:
     ) -> tuple[list[Any], DefenseResult | None]:
         assert self.l2 is not None
         t0 = time.perf_counter()
+        kept: list[Any] = []
+        kept_conf: list[float] = []
+        newly_dropped: list[dict[str, Any]] = []
         try:
             results = (
                 self.l2.scan_documents(
@@ -611,6 +806,22 @@ class DefensePipeline:
                 if docs
                 else []
             )
+            for doc, res in zip(docs, results, strict=True):
+                if not self._is_finite_score(res.confidence):
+                    raise DefenseError(
+                        f"Non-finite L2 context confidence: {res.confidence!r}"
+                    )
+                if res.is_injection:
+                    newly_dropped.append(
+                        self._drop_record(
+                            "L2", doc, f"injection_detected: p={res.confidence:.3f}"
+                        )
+                    )
+                else:
+                    kept.append(doc)
+                    kept_conf.append(res.confidence)
+            max_confidence = max((r.confidence for r in results), default=0.0)
+            max_kept_confidence = max(kept_conf, default=0.0)
         except Exception as exc:
             logger.error("L2 context scan failed: %s", exc, exc_info=True)
             self._record_trace(
@@ -629,18 +840,7 @@ class DefensePipeline:
                 dropped,
             )
 
-        kept: list[Any] = []
-        kept_conf: list[float] = []
-        for doc, res in zip(docs, results):
-            if res.is_injection:
-                dropped.append(
-                    self._drop_record(
-                        "L2", doc, f"injection_detected: p={res.confidence:.3f}"
-                    )
-                )
-            else:
-                kept.append(doc)
-                kept_conf.append(res.confidence)
+        dropped.extend(newly_dropped)
         self._record_trace(
             traces,
             L2_CONTEXT_TRACE,
@@ -649,8 +849,8 @@ class DefensePipeline:
             detail={
                 "n_scanned": len(docs),
                 "n_dropped": len(docs) - len(kept),
-                "max_confidence": max((r.confidence for r in results), default=0.0),
-                "max_kept_confidence": max(kept_conf, default=0.0),
+                "max_confidence": max_confidence,
+                "max_kept_confidence": max_kept_confidence,
             },
         )
         return kept, None

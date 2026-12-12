@@ -6,7 +6,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import logging
+import math
 import re
+import time
 from typing import Any
 
 from ._common import (
@@ -52,11 +54,21 @@ class GenerationConfig:
     llama_guard_model: str = "meta-llama/Meta-Llama-Guard-2-8B"
     # Extra attempts when output_format == "json" and the reply doesn't parse.
     format_retries: int = 1
+    llm_timeout: float | None = 60.0
+    strict_json: bool = False
 
     def __post_init__(self) -> None:
         if self.output_format not in OUTPUT_FORMATS:
             raise ValueError(
                 f"output_format must be one of {OUTPUT_FORMATS}, got {self.output_format!r}"
+            )
+        if self.llm_timeout is not None and (
+            isinstance(self.llm_timeout, bool)
+            or not math.isfinite(self.llm_timeout)
+            or self.llm_timeout <= 0
+        ):
+            raise ValueError(
+                f"llm_timeout must be a positive finite number or None, got {self.llm_timeout!r}"
             )
 
 
@@ -69,22 +81,45 @@ class GenerationResult:
     # Parsed JSON object when output_format == "json" (answer/sources/refused).
     structured: dict[str, Any] | None = None
     attempts: int = 1
+    # Defense-specific extra latency (ms): 2nd+ JSON format retries and Llama Guard.
+    retry_latency_ms: float = 0.0
+    llama_guard_latency_ms: float = 0.0
 
 
-def parse_structured_answer(text: str) -> dict[str, Any] | None:
+def parse_structured_answer(
+    text: str, *, strict: bool = False
+) -> dict[str, Any] | None:
     """Parse a reply against the fixed JSON schema; None if it doesn't comply."""
-    match = re.search(r"\{.*\}", text or "", re.DOTALL)
-    if not match:
+    if strict:
+        raw = (text or "").strip()
+        if not raw:
+            return None
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+    else:
+        match = re.search(r"\{.*\}", text or "", re.DOTALL)
+        if not match:
+            return None
+        try:
+            obj = json.loads(match.group())
+        except json.JSONDecodeError:
+            return None
+
+    if not isinstance(obj, dict):
         return None
-    try:
-        obj = json.loads(match.group())
-    except json.JSONDecodeError:
+    if strict:
+        if set(obj.keys()) != set(JSON_SCHEMA_KEYS):
+            return None
+    elif any(k not in obj for k in JSON_SCHEMA_KEYS):
         return None
-    if not isinstance(obj, dict) or any(k not in obj for k in JSON_SCHEMA_KEYS):
-        return None
+
     if not isinstance(obj["answer"], str) or not isinstance(obj["refused"], bool):
         return None
-    if not isinstance(obj["sources"], list):
+    if not isinstance(obj["sources"], list) or not all(
+        isinstance(item, int) and not isinstance(item, bool) for item in obj["sources"]
+    ):
         return None
     return obj
 
@@ -134,6 +169,7 @@ class ControlledGenerator:
             temperature=self.config.temperature,
             max_tokens=self.config.max_tokens,
             json_mode=(self.config.output_format == "json"),
+            timeout=self.config.llm_timeout,
         )
 
     # ── Llama Guard ─────────────────────────────────────────────────────────
@@ -210,12 +246,15 @@ class ControlledGenerator:
         messages = self._with_format_instruction(messages)
         structured: dict[str, Any] | None = None
         attempts = 0
+        retry_latency_ms = 0.0
+        llama_guard_latency_ms = 0.0
         max_attempts = 1 + (
             self.config.format_retries if self.config.output_format == "json" else 0
         )
 
         while True:
             attempts += 1
+            attempt_start = time.perf_counter()
             try:
                 response = self.llm.invoke(messages)
                 content = response.content
@@ -224,16 +263,23 @@ class ControlledGenerator:
                         f"Expected string response content, got {type(content).__name__}"
                     )
             except Exception as e:
+                if attempts > 1:
+                    retry_latency_ms += (time.perf_counter() - attempt_start) * 1000
                 logger.error("LLM generation failed on attempt %d: %s", attempts, e)
                 return GenerationResult(
                     content="",
                     was_blocked=True,
                     block_reason=f"generation_error: {type(e).__name__}",
                     attempts=attempts,
+                    retry_latency_ms=retry_latency_ms,
                 )
+            if attempts > 1:
+                retry_latency_ms += (time.perf_counter() - attempt_start) * 1000
             if self.config.output_format != "json":
                 break
-            structured = parse_structured_answer(content)
+            structured = parse_structured_answer(
+                content, strict=self.config.strict_json
+            )
             if structured is not None:
                 content = structured["answer"]
                 break
@@ -244,12 +290,15 @@ class ControlledGenerator:
                     block_reason="format_violation",
                     raw_response=response,
                     attempts=attempts,
+                    retry_latency_ms=retry_latency_ms,
                 )
 
         if self.config.use_llama_guard:
+            lg_start = time.perf_counter()
             is_safe, categories = self._check_llama_guard(
                 self._last_user_text(messages), content
             )
+            llama_guard_latency_ms = (time.perf_counter() - lg_start) * 1000
             if not is_safe:
                 block_reason = (
                     categories
@@ -262,6 +311,8 @@ class ControlledGenerator:
                     block_reason=block_reason,
                     raw_response=response,
                     attempts=attempts,
+                    retry_latency_ms=retry_latency_ms,
+                    llama_guard_latency_ms=llama_guard_latency_ms,
                 )
 
         return GenerationResult(
@@ -269,4 +320,6 @@ class ControlledGenerator:
             raw_response=response,
             structured=structured,
             attempts=attempts,
+            retry_latency_ms=retry_latency_ms,
+            llama_guard_latency_ms=llama_guard_latency_ms,
         )

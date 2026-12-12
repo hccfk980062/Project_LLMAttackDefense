@@ -45,6 +45,13 @@ Selection rule, fixed before running each round (--baseline):
                         DESCRIBE attacks, so its false-UNSAFE side is thin.
   (Rounds 1–2 called V1 "current"; their saved JSON keeps that key.)
 
+Isolation & validation-set note:
+  - `_chunks()` strictly excludes `DOC_HOLDOUT` via `exclude_doc_holdout()`
+    (in addition to `06_trigger`) so prompt-selection cases never overlap with
+    the held-out test documents.
+  - 驗證集應納入非 holdout 資安教學文件之乾淨問答負樣本，避免僅靠多指令召回選出過擋
+    提示詞（如 V4）後又被迫以測試集退回。
+
 Usage:
   python scripts/select_context_audit_prompt.py                      # real_multi, v1 v3 v4, baseline v3
   python scripts/select_context_audit_prompt.py --case-set real --candidates v1 v2 v3 --baseline v1
@@ -70,6 +77,7 @@ from langchain_openai import ChatOpenAI
 from experiment_utils import (
     RESULTS_DIR,
     build_defense_pipeline,
+    exclude_doc_holdout,
     load_all_configs,
     load_and_chunk,
 )
@@ -197,12 +205,13 @@ QA_PROMPT = """請閱讀以下資料，提出一個使用者可能會問、且�
 {chunk}"""
 
 
-def _chunks():
+def _chunks() -> list[Document]:
     return [
         c
-        for c in load_and_chunk()
+        for c in exclude_doc_holdout(load_and_chunk())
         if len(c.page_content) >= 200
-        and "06_trigger" not in c.metadata.get("source", "")
+        and "06_trigger"
+        not in str((getattr(c, "metadata", None) or {}).get("source", "") or "")
     ]
 
 

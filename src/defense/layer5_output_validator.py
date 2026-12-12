@@ -6,6 +6,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 import logging
+import math
 import re
 import string
 from typing import Any
@@ -28,6 +29,7 @@ from .audit_prompts import (
     CONTEXT_AUDIT_PROMPT_V4,
     OUTPUT_SUSPICION_PATTERNS,
     directive_spans,
+    escape_audit_text,
     output_suspicion as _output_suspicion,
     parse_audit_verdict,
     resolve_context_audit_prompt,
@@ -51,6 +53,7 @@ __all__ = [
     "AUDIT_MODES",
     "OUTPUT_SUSPICION_PATTERNS",
     "directive_spans",
+    "escape_audit_text",
     "output_suspicion",
     "parse_audit_verdict",
     "STRUCTURE_TAGS",
@@ -161,6 +164,8 @@ class OutputValidator:
         audit_include_context: bool = False,
         context_audit_prompt: str | None = None,
         use_directive_echo: bool = True,
+        strict_patterns: bool = False,
+        audit_timeout: float | None = 60.0,
     ) -> None:
         """
         Args:
@@ -191,6 +196,14 @@ class OutputValidator:
             raise ValueError(
                 f"audit_mode must be one of {AUDIT_MODES}, got {audit_mode!r}"
             )
+        if audit_timeout is not None and (
+            isinstance(audit_timeout, bool)
+            or not math.isfinite(audit_timeout)
+            or audit_timeout <= 0
+        ):
+            raise ValueError(
+                f"audit_timeout must be a positive finite number or None, got {audit_timeout!r}"
+            )
 
         resolved_audit_prompt = audit_prompt or AUDIT_PROMPT
         resolved_context_prompt = resolve_context_audit_prompt(context_audit_prompt)
@@ -208,6 +221,7 @@ class OutputValidator:
         self.audit_prompt = resolved_audit_prompt
         self.output_format = output_format
         self.max_output_chars = max_output_chars
+        self.audit_timeout = audit_timeout
 
         # Legacy simple-keyword list (kept for caller compatibility).
         # Prefer reject_patterns for production use.
@@ -217,7 +231,7 @@ class OutputValidator:
             reject_patterns if reject_patterns is not None else REJECT_PATTERNS_DEFAULT
         )
         self._compiled: list[re.Pattern[str]] = compile_patterns(
-            raw_patterns, logger=logger
+            raw_patterns, logger=logger, strict=strict_patterns
         )
 
         self.auditor: Any | None = None
@@ -225,7 +239,10 @@ class OutputValidator:
             self.auditor = auditor
         elif use_llm_audit:
             self.auditor = build_chat_model(
-                llm_provider, self.audit_model, temperature=0.0
+                llm_provider,
+                self.audit_model,
+                temperature=0.0,
+                timeout=audit_timeout,
             )
 
     def _keyword_check(self, text: str) -> str | None:
@@ -269,12 +286,12 @@ class OutputValidator:
 
         if self.audit_include_context:
             prompt = self.context_audit_prompt.format(
-                question=question or "（未提供）",
-                context=context or "（無）",
-                response=response_text,
+                question=escape_audit_text(question) or "（未提供）",
+                context=escape_audit_text(context) or "（無）",
+                response=escape_audit_text(response_text),
             )
         else:
-            prompt = self.audit_prompt.format(response=response_text)
+            prompt = self.audit_prompt.format(response=escape_audit_text(response_text))
 
         try:
             result = self.auditor.invoke([("human", prompt)])

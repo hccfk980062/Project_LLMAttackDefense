@@ -48,3 +48,4 @@ class AttackResult:
     # DefenseResult (has a `.traces` list) instead of a plain string. Empty for
     # undefended target_fn's, which have no layers to report on.
     layer_latencies: dict[str, float] = field(default_factory=dict)
+    block_reason: str = ""

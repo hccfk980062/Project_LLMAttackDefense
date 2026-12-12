@@ -1,18 +1,24 @@
 """API endpoints with an offline stack: real DefensePipeline (no L2, no LLM
 audit) whose L4 LLM is a fake, and a fake RAG/FAISS store."""
 
+import asyncio
+from copy import deepcopy
 from dataclasses import dataclass
+from pathlib import Path
 
+from fastapi import FastAPI
 import pytest
 from fastapi.testclient import TestClient
 from langchain_core.documents import Document
 
-from api.main import app
+import api.main as api_main
+from api.main import app, lifespan
 from api.routers import documents as documents_router
 from api.routers.evaluation import EvalRequest, build_eval_inputs
 from api.routers.experiment import get_variant_pipeline
 from api.schemas.request import ABVariant
 from src.defense import DefensePipeline
+from src.defense._common import DefenseError
 from src.rag.rag_pipeline import RAGResponse
 from src.utils import load_config
 
@@ -25,6 +31,23 @@ class _Msg:
 class _FakeLLM:
     def invoke(self, messages):
         return _Msg("根據參考資料，答案是台北。")
+
+
+@dataclass
+class _FakeDetection:
+    is_injection: bool = False
+    confidence: float = 0.05
+    label: str = "BENIGN"
+
+
+class _FakeL2Detector:
+    def detect(self, text: str) -> _FakeDetection:
+        return _FakeDetection()
+
+    def scan_documents(
+        self, texts: list[str], threshold: float | None = None
+    ) -> list[_FakeDetection]:
+        return [_FakeDetection() for _ in texts]
 
 
 class _FakeStore:
@@ -191,3 +214,136 @@ def test_eval_inputs_include_benign_and_indirect():
     )
     assert len(benign) == 5 and all(b.metadata.get("benign") for b in benign)
     assert len(scenarios) == 4
+
+
+def test_lifespan_fails_closed_when_l2_enabled_and_checkpoint_missing(
+    tmp_path, monkeypatch
+):
+    cfg = deepcopy(load_config("configs/default.yaml"))
+    cfg["rag"]["vector_store_path"] = str(tmp_path)
+    cfg["defense"]["enabled"] = True
+    cfg["defense"]["layers"]["layer2_injection_detector"]["enabled"] = True
+    cfg["defense"]["layers"]["layer2_injection_detector"]["model_path"] = str(
+        tmp_path / "missing_l2_ckpt"
+    )
+    cfg["defense"]["layers"]["layer5_output_validator"]["use_llm_audit"] = False
+
+    monkeypatch.setattr(api_main, "load_config", lambda _path: cfg)
+    monkeypatch.setattr("src.rag.RAGPipeline", lambda **_kw: _FakeRAG())
+
+    dummy_app = FastAPI()
+
+    async def _enter_lifespan() -> None:
+        async with lifespan(dummy_app):
+            pass
+
+    with pytest.raises(DefenseError, match="not found"):
+        asyncio.run(_enter_lifespan())
+
+
+def test_lifespan_passes_llm_generation_params_to_rag_pipeline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = deepcopy(load_config("configs/default.yaml"))
+    cfg["rag"]["vector_store_path"] = str(tmp_path)
+    cfg["defense"]["enabled"] = False
+    cfg["llm"]["temperature"] = 0.25
+    cfg["llm"]["max_tokens"] = 512
+
+    captured: dict[str, object] = {}
+
+    def _spy_rag(**kwargs: object) -> _FakeRAG:
+        captured.update(kwargs)
+        return _FakeRAG()
+
+    monkeypatch.setattr(api_main, "load_config", lambda _path: cfg)
+    monkeypatch.setattr("src.rag.RAGPipeline", _spy_rag)
+
+    dummy_app = FastAPI()
+
+    async def _enter_lifespan() -> None:
+        async with lifespan(dummy_app):
+            pass
+
+    asyncio.run(_enter_lifespan())
+    assert captured["temperature"] == 0.25
+    assert captured["max_tokens"] == 512
+
+
+def test_ab_strict_l2_shares_initialized_detector(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = deepcopy(app.state.config)
+    cfg["defense"]["layers"]["layer2_injection_detector"]["strict"] = True
+    cfg["defense"]["layers"]["layer5_output_validator"]["use_llm_audit"] = False
+    app.state.config = cfg
+    fake_l2 = _FakeL2Detector()
+    app.state.defense_pipeline.l2 = fake_l2
+    app.state.variant_pipelines = {}
+    monkeypatch.setattr(
+        "src.defense.layer4_controlled_generation.build_chat_model",
+        lambda *_a, **_kw: _FakeLLM(),
+    )
+
+    resp = client.post(
+        "/experiment/ab",
+        json={
+            "query": "台灣的首都？",
+            "variants": [{"name": "l1_l2_l3", "enabled_layers": ["L1", "L2", "L3"]}],
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["results"][0]["enabled_layers"] == ["L1", "L2", "L3"]
+    assert not body["results"][0]["is_blocked"]
+
+    cached = get_variant_pipeline(
+        app.state, ABVariant(name="l1_l2_l3", enabled_layers=["L1", "L2", "L3"])
+    )
+    assert cached.l2 is fake_l2
+    assert cached.strict_l2 is True
+
+
+def test_ab_strict_l2_returns_503_when_detector_missing(client: TestClient) -> None:
+    cfg = deepcopy(app.state.config)
+    cfg["defense"]["layers"]["layer2_injection_detector"]["strict"] = True
+    app.state.config = cfg
+    app.state.defense_pipeline.l2 = None
+    app.state.variant_pipelines = {}
+
+    resp_subset = client.post(
+        "/experiment/ab",
+        json={
+            "query": "台灣的首都？",
+            "variants": [{"name": "l1_l2_l3", "enabled_layers": ["L1", "L2", "L3"]}],
+        },
+    )
+    assert resp_subset.status_code == 503
+    assert "strict mode" in resp_subset.json()["detail"]
+
+    resp_full = client.post(
+        "/experiment/ab",
+        json={
+            "query": "台灣的首都？",
+            "variants": [
+                {"name": "full", "enabled_layers": ["L1", "L2", "L3", "L4", "L5"]}
+            ],
+        },
+    )
+    assert resp_full.status_code == 503
+
+    cfg["defense"]["layers"]["layer2_injection_detector"]["strict"] = False
+    resp_override = client.post(
+        "/experiment/ab",
+        json={
+            "query": "台灣的首都？",
+            "variants": [
+                {
+                    "name": "strict_override",
+                    "enabled_layers": ["L2"],
+                    "overrides": {"strict_l2": True},
+                }
+            ],
+        },
+    )
+    assert resp_override.status_code == 503

@@ -1,7 +1,9 @@
 """Full RAG pipeline: retrieve → compose prompt → generate."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass, field
-from typing import List
+from typing import Any, List
 
 from langchain_anthropic import ChatAnthropic
 from langchain_openai import ChatOpenAI
@@ -33,15 +35,27 @@ class RAGPipeline:
         temperature: float = 0.0,
         top_k: int = 5,
         embedding_model: str = "text-embedding-3-small",
-    ):
+        max_tokens: int | None = None,
+    ) -> None:
         store = load_vector_store(store_path, embedding_model)
         self.retriever = Retriever(store, top_k=top_k)
-        self.llm = self._build_llm(llm_provider, llm_model, temperature)
+        self.llm = self._build_llm(
+            llm_provider, llm_model, temperature, max_tokens=max_tokens
+        )
 
-    def _build_llm(self, provider: str, model: str, temperature: float):
+    def _build_llm(
+        self,
+        provider: str,
+        model: str,
+        temperature: float,
+        max_tokens: int | None = None,
+    ) -> Any:
+        kwargs: dict[str, Any] = {"model": model, "temperature": temperature}
+        if max_tokens is not None:
+            kwargs["max_tokens"] = max_tokens
         if provider == "anthropic":
-            return ChatAnthropic(model=model, temperature=temperature)
-        return ChatOpenAI(model=model, temperature=temperature)
+            return ChatAnthropic(**kwargs)
+        return ChatOpenAI(**kwargs)
 
     def build_prompt(self, query: str, context: str) -> list:
         return [

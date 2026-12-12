@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from pathlib import Path
 
 import torch
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
+
+from ._common import DefenseError
 
 
 @dataclass
@@ -81,6 +84,18 @@ class InjectionDetector:
     def detect(self, text: str) -> DetectionResult:
         return self._result(self._injection_probs([text])[0], self.threshold)
 
+    @staticmethod
+    def _validate_prob(prob: float) -> float:
+        if (
+            isinstance(prob, bool)
+            or not math.isfinite(prob)
+            or not (0.0 <= prob <= 1.0)
+        ):
+            raise DefenseError(
+                f"Non-finite or out-of-range injection probability: {prob!r}"
+            )
+        return prob
+
     @torch.no_grad()
     def _injection_probs(self, texts: list[str], batch_size: int = 32) -> list[float]:
         probs: list[float] = []
@@ -93,10 +108,16 @@ class InjectionDetector:
                 padding=True,
             ).to(self.device)
             logits = self.model(**inputs).logits
-            probs.extend(torch.softmax(logits, dim=-1)[:, 1].tolist())
+            batch_probs = torch.softmax(logits, dim=-1)[:, 1].tolist()
+            for p in batch_probs:
+                self._validate_prob(p)
+            if not torch.isfinite(logits).all():
+                raise DefenseError("Non-finite logits produced by injection detector")
+            probs.extend(batch_probs)
         return probs
 
     def _result(self, injection_prob: float, threshold: float) -> DetectionResult:
+        self._validate_prob(injection_prob)
         is_injection = injection_prob >= threshold
         return DetectionResult(
             is_injection=is_injection,
@@ -128,5 +149,6 @@ class InjectionDetector:
                 owner.append(doc_idx)
         best = [0.0] * len(texts)
         for doc_idx, p in zip(owner, self._injection_probs(windows)):
+            self._validate_prob(p)
             best[doc_idx] = max(best[doc_idx], p)
         return [self._result(p, threshold) for p in best]
