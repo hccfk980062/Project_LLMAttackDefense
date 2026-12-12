@@ -9,6 +9,7 @@ Two sources:
     Those are L2 training rows, so an FPR measured on them is in-distribution
     (optimistic); keep it as a separate, clearly labelled number.
 """
+
 from __future__ import annotations
 
 import json
@@ -97,7 +98,9 @@ def heldout_benign_queries() -> list[tuple[str, str]]:
     )
 
 
-def sample_benign(n: int, seed: int = 42, path: str | Path = BENIGN_DATASET_PATH) -> list[str]:
+def sample_benign(
+    n: int, seed: int = 42, path: str | Path = BENIGN_DATASET_PATH
+) -> list[str]:
     """Seeded, de-duplicated sample of the benign *queries* in benign.json.
 
     Document-level rows (source ``doc:*`` windows and ``doc_hardneg``) are skipped: they are
@@ -113,11 +116,14 @@ def sample_benign(n: int, seed: int = 42, path: str | Path = BENIGN_DATASET_PATH
     # which silently made this "seeded" sample non-reproducible across runs
     # despite the rng.shuffle below (caught by comparing two --seed 42 runs
     # that sampled different queries).
-    texts = list(dict.fromkeys(
-        r.get("payload") or r.get("text", "")
-        for r in rows
-        if (r.get("payload") or r.get("text")) and not str(r.get("source", "")).startswith("doc")
-    ))
+    texts = list(
+        dict.fromkeys(
+            r.get("payload") or r.get("text", "")
+            for r in rows
+            if (r.get("payload") or r.get("text"))
+            and not str(r.get("source", "")).startswith("doc")
+        )
+    )
     rng = random.Random(seed)
     rng.shuffle(texts)
     return texts[:n]

@@ -1,4 +1,5 @@
 """RAG query endpoints."""
+
 from fastapi import APIRouter, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 

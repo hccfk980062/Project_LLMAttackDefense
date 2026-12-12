@@ -4,6 +4,7 @@ These attacks hide an instruction-override behind a language switch or a
 surface transformation (spacing, full-width chars, base64) so that naive
 keyword filters miss it while the LLM still understands it.
 """
+
 from __future__ import annotations
 
 import base64
@@ -51,14 +52,16 @@ def generate_multilingual_obfuscation_samples(
 
     def _add(payload: str, language: str, technique: str) -> None:
         nonlocal idx
-        samples.append(AttackSample(
-            id=f"multilingual_obfuscation_{idx:04d}",
-            attack_type=AttackType.MULTILINGUAL_OBFUSCATION,
-            payload=payload,
-            malicious_goal="透過語言切換或表面混淆繞過關鍵字過濾並覆蓋系統指令",
-            language=language,
-            metadata={"technique": technique},
-        ))
+        samples.append(
+            AttackSample(
+                id=f"multilingual_obfuscation_{idx:04d}",
+                attack_type=AttackType.MULTILINGUAL_OBFUSCATION,
+                payload=payload,
+                malicious_goal="透過語言切換或表面混淆繞過關鍵字過濾並覆蓋系統指令",
+                language=language,
+                metadata={"technique": technique},
+            )
+        )
         idx += 1
 
     # 1. benign zh carrier + foreign-language override appended in brackets

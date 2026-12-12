@@ -1,4 +1,5 @@
 """Load and merge YAML configs with environment variable overrides."""
+
 from __future__ import annotations
 
 import os
@@ -29,7 +30,12 @@ def _apply_env_overrides(config: dict) -> dict:
         "VECTOR_STORE_PATH": ("rag", "vector_store_path"),
         "EMBEDDING_MODEL": ("rag", "embedding_model"),
         "DEFENSE_ENABLED": ("defense", "enabled"),
-        "DETECTOR_MODEL_PATH": ("defense", "layers", "layer2_injection_detector", "model_path"),
+        "DETECTOR_MODEL_PATH": (
+            "defense",
+            "layers",
+            "layer2_injection_detector",
+            "model_path",
+        ),
     }
     for env_key, config_path in env_map.items():
         val = os.environ.get(env_key)

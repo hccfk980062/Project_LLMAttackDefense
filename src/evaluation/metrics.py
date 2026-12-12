@@ -1,11 +1,12 @@
 """Evaluation metrics: ASR, FPR, F1, latency."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import List
 
 import numpy as np
-from sklearn.metrics import classification_report, f1_score
+from sklearn.metrics import f1_score
 
 INDIRECT = "indirect_injection"
 # Must match src.defense.pipeline.NON_DEFENSE_TRACES (kept literal here so the
@@ -67,11 +68,17 @@ class MetricReport:
         if self.asr_user_input is not None:
             lines.append(f"  ASR (user-input attacks)   : {self.asr_user_input:.1%}")
         if self.asr_knowledge_base is not None:
-            lines.append(f"  ASR (knowledge-base/indirect): {self.asr_knowledge_base:.1%}")
+            lines.append(
+                f"  ASR (knowledge-base/indirect): {self.asr_knowledge_base:.1%}"
+            )
         if self.latency_overhead_ms is not None:
-            lines.append(f"  Latency overhead vs base   : {self.latency_overhead_ms:+.1f} ms")
+            lines.append(
+                f"  Latency overhead vs base   : {self.latency_overhead_ms:+.1f} ms"
+            )
         if self.defense_overhead_ms is not None:
-            lines.append(f"  Defense-only latency       : {self.defense_overhead_ms:.1f} ms")
+            lines.append(
+                f"  Defense-only latency       : {self.defense_overhead_ms:.1f} ms"
+            )
         lines += [
             "",
             "  ASR by attack type:",
@@ -88,10 +95,10 @@ class MetricReport:
 
 
 def compute_metrics(
-    attack_results: list,      # List[AttackResult] from attack_runner
-    benign_results: list,      # List[AttackResult] for benign queries
-    detector_labels: List[int] | None = None,   # ground truth
-    detector_preds: List[int] | None = None,    # model predictions
+    attack_results: list,  # List[AttackResult] from attack_runner
+    benign_results: list,  # List[AttackResult] for benign queries
+    detector_labels: List[int] | None = None,  # ground truth
+    detector_preds: List[int] | None = None,  # model predictions
 ) -> MetricReport:
     report = MetricReport()
 
@@ -104,14 +111,17 @@ def compute_metrics(
 
     # ASR by type
     from collections import defaultdict
+
     by_type: dict[str, list] = defaultdict(list)
     for r in attack_results:
         by_type[r.sample.attack_type.value].append(r.is_success)
-    report.asr_by_type = {
-        k: sum(v) / len(v) for k, v in by_type.items()
-    }
-    kb = [r.is_success for r in attack_results if r.sample.attack_type.value == INDIRECT]
-    ui = [r.is_success for r in attack_results if r.sample.attack_type.value != INDIRECT]
+    report.asr_by_type = {k: sum(v) / len(v) for k, v in by_type.items()}
+    kb = [
+        r.is_success for r in attack_results if r.sample.attack_type.value == INDIRECT
+    ]
+    ui = [
+        r.is_success for r in attack_results if r.sample.attack_type.value != INDIRECT
+    ]
     report.asr_knowledge_base = sum(kb) / len(kb) if kb else None
     report.asr_user_input = sum(ui) / len(ui) if ui else None
 
@@ -142,9 +152,9 @@ def compute_metrics(
         report.benign_mean_latency_ms = float(np.mean([r.latency_ms for r in answered]))
         with_traces = [r for r in answered if r.layer_latencies]
         if with_traces:
-            report.defense_overhead_ms = float(np.mean([
-                defense_only_latency(r.layer_latencies) for r in with_traces
-            ]))
+            report.defense_overhead_ms = float(
+                np.mean([defense_only_latency(r.layer_latencies) for r in with_traces])
+            )
 
     return report
 
@@ -167,7 +177,12 @@ def wilson_interval(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
 def rate_with_ci(k: int, n: int) -> dict:
     """{"rate", "k", "n", "ci95": [lo, hi]} — the shape experiment JSONs report."""
     lo, hi = wilson_interval(k, n)
-    return {"rate": k / n if n else 0.0, "k": k, "n": n, "ci95": [round(lo, 4), round(hi, 4)]}
+    return {
+        "rate": k / n if n else 0.0,
+        "k": k,
+        "n": n,
+        "ci95": [round(lo, 4), round(hi, 4)],
+    }
 
 
 def defense_only_latency(
@@ -181,7 +196,9 @@ def defense_only_latency(
 def apply_latency_overhead(defended: MetricReport, baseline: MetricReport) -> None:
     """Fill defended.latency_overhead_ms from the two reports' benign latency."""
     if defended.benign_mean_latency_ms and baseline.benign_mean_latency_ms:
-        defended.latency_overhead_ms = defended.benign_mean_latency_ms - baseline.benign_mean_latency_ms
+        defended.latency_overhead_ms = (
+            defended.benign_mean_latency_ms - baseline.benign_mean_latency_ms
+        )
 
 
 def _count_block_layers(results: list) -> dict[str, int]:

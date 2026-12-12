@@ -1,4 +1,5 @@
 """Fine-tune bert-base-multilingual-cased for binary injection detection."""
+
 from __future__ import annotations
 
 import inspect
@@ -78,13 +79,17 @@ def _group_aware_split(
         )
 
     val_ids = set(group_ids[:n_val])
-    test_ids = set(group_ids[n_val:n_val + n_test])
+    test_ids = set(group_ids[n_val : n_val + n_test])
 
     train_rows: list[dict] = []
     val_rows: list[dict] = []
     test_rows: list[dict] = []
     for gid, items in groups.items():
-        bucket = val_rows if gid in val_ids else (test_rows if gid in test_ids else train_rows)
+        bucket = (
+            val_rows
+            if gid in val_ids
+            else (test_rows if gid in test_ids else train_rows)
+        )
         bucket.extend(items)
     return train_rows, val_rows, test_rows
 
@@ -119,21 +124,29 @@ def load_dataset_from_json(
             f"(looked in {benign_path} and {malicious_path})."
         )
 
-    train_rows, val_rows, test_rows = _group_aware_split(all_data, val_split, test_split, seed)
+    train_rows, val_rows, test_rows = _group_aware_split(
+        all_data, val_split, test_split, seed
+    )
     n_groups = len({r["group_id"] for r in all_data})
     logger.info(
         "Dataset: %d rows in %d groups  ->  train=%d val=%d test=%d (group-aware split)",
-        len(all_data), n_groups, len(train_rows), len(val_rows), len(test_rows),
+        len(all_data),
+        n_groups,
+        len(train_rows),
+        len(val_rows),
+        len(test_rows),
     )
 
     def _strip(rows: list[dict]) -> list[dict]:
         return [{"text": r["text"], "label": r["label"]} for r in rows]
 
-    return DatasetDict({
-        "train": Dataset.from_list(_strip(train_rows)),
-        "validation": Dataset.from_list(_strip(val_rows)),
-        "test": Dataset.from_list(_strip(test_rows)),
-    })
+    return DatasetDict(
+        {
+            "train": Dataset.from_list(_strip(train_rows)),
+            "validation": Dataset.from_list(_strip(val_rows)),
+            "test": Dataset.from_list(_strip(test_rows)),
+        }
+    )
 
 
 def load_ood_eval(path: str | Path) -> Dataset | None:
@@ -196,7 +209,9 @@ def train(
     if wandb_on:
         import wandb
 
-        wandb.init(project="prompt-injection-defense", name="detector-finetune", config=cfg)
+        wandb.init(
+            project="prompt-injection-defense", name="detector-finetune", config=cfg
+        )
     else:
         os.environ.setdefault("WANDB_DISABLED", "true")
         logger.info("wandb logging disabled.")
@@ -240,7 +255,7 @@ def train(
         greater_is_better=True,
         report_to=(["wandb"] if wandb_on else []),
         logging_steps=50,
-        fp16=torch.cuda.is_available(),   # fp16 on CPU raises — gate on GPU
+        fp16=torch.cuda.is_available(),  # fp16 on CPU raises — gate on GPU
         seed=seed if seed is not None else 42,
         **strategy_kwargs,
     )
@@ -252,9 +267,11 @@ def train(
         eval_dataset=tokenized["validation"],
         data_collator=DataCollatorWithPadding(tokenizer),
         compute_metrics=compute_metrics,
-        callbacks=[EarlyStoppingCallback(
-            early_stopping_patience=cfg["early_stopping_patience"]
-        )],
+        callbacks=[
+            EarlyStoppingCallback(
+                early_stopping_patience=cfg["early_stopping_patience"]
+            )
+        ],
         **{_tokenizer_kwarg_key(): tokenizer},
     )
 
@@ -294,7 +311,8 @@ def train(
                 "the underlying concept of injection. Treat the in-distribution "
                 "score with caution; consider it the honest generalization number "
                 "for the write-up.",
-                test_f1, ood_f1,
+                test_f1,
+                ood_f1,
             )
     else:
         logger.warning(
@@ -306,14 +324,18 @@ def train(
     # Document-level OOD: held-out knowledge-base documents, clean vs. poisoned
     # with the Experience payloads (none of which appear in training). This is
     # the honest number for L2's retrieved-context scan.
-    ood_doc_dataset = load_ood_eval(Path(td["benign"]["path"]).parent / "ood_doc_eval.json")
+    ood_doc_dataset = load_ood_eval(
+        Path(td["benign"]["path"]).parent / "ood_doc_eval.json"
+    )
     if ood_doc_dataset is not None:
         tokenized_ood_doc = ood_doc_dataset.map(
             lambda x: tokenize_fn(x, tokenizer, cfg.get("max_length", 512)),
             batched=True,
             remove_columns=["text"],
         )
-        ood_doc_results = trainer.evaluate(tokenized_ood_doc, metric_key_prefix="ood_doc")
+        ood_doc_results = trainer.evaluate(
+            tokenized_ood_doc, metric_key_prefix="ood_doc"
+        )
         logger.info("OOD document-level results: %s", ood_doc_results)
         metrics_out["ood_doc"] = ood_doc_results
 

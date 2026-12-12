@@ -1,4 +1,5 @@
 """FastAPI application entry point."""
+
 import os
 from contextlib import asynccontextmanager
 
@@ -24,10 +25,11 @@ async def lifespan(app: FastAPI):
     app.state.config = config
     app.state.rag_pipeline = None
     app.state.defense_pipeline = None
-    app.state.variant_pipelines = {}   # /experiment/ab cache
+    app.state.variant_pipelines = {}  # /experiment/ab cache
 
     if os.path.exists(store_path):
         from src.rag import RAGPipeline
+
         app.state.rag_pipeline = RAGPipeline(
             store_path=store_path,
             llm_provider=llm_provider,
@@ -46,10 +48,14 @@ async def lifespan(app: FastAPI):
             # threshold, use_llm_audit, use_llama_guard, ...) the rest of the
             # framework is measured with.
             app.state.defense_pipeline = DefensePipeline.from_config(
-                config, app.state.rag_pipeline.retriever, SYSTEM_PROMPT,
+                config,
+                app.state.rag_pipeline.retriever,
+                SYSTEM_PROMPT,
             )
             l2_active = app.state.defense_pipeline.l2 is not None
-            logger.info(f"Defense pipeline initialized (L2 detector: {'on' if l2_active else 'off — no checkpoint'}).")
+            logger.info(
+                f"Defense pipeline initialized (L2 detector: {'on' if l2_active else 'off — no checkpoint'})."
+            )
     else:
         logger.warning(
             f"Vector store not found at {store_path}. "

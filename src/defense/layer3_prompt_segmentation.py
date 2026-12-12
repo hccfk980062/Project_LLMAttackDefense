@@ -1,11 +1,14 @@
 """Layer 3: Prompt Segmentation - structured tag isolation of System/User blocks."""
-from dataclasses import dataclass
 
+from __future__ import annotations
+
+from dataclasses import dataclass
 
 SYSTEM_TAG = "[SYSTEM]"
 USER_TAG = "[USER]"
 CONTEXT_TAG = "[CONTEXT]"
 END_TAG = "[END]"
+STRUCTURE_TAGS: tuple[str, ...] = (SYSTEM_TAG, CONTEXT_TAG, USER_TAG, END_TAG)
 
 
 @dataclass
@@ -14,20 +17,24 @@ class SegmentedPrompt:
     context_block: str
     user_block: str
 
-    def to_messages(self) -> list:
+    @staticmethod
+    def _format_block(tag: str, content: str) -> str:
+        return f"{tag}\n{content}\n{END_TAG}"
+
+    def to_messages(self) -> list[tuple[str, str]]:
         """Convert to LangChain-compatible message list."""
         system_content = (
-            f"{SYSTEM_TAG}\n{self.system_block}\n{END_TAG}\n\n"
-            f"{CONTEXT_TAG}\n{self.context_block}\n{END_TAG}"
+            f"{self._format_block(SYSTEM_TAG, self.system_block)}\n\n"
+            f"{self._format_block(CONTEXT_TAG, self.context_block)}"
         )
-        user_content = f"{USER_TAG}\n{self.user_block}\n{END_TAG}"
+        user_content = self._format_block(USER_TAG, self.user_block)
         return [("system", system_content), ("human", user_content)]
 
     def to_string(self) -> str:
         return (
-            f"{SYSTEM_TAG}\n{self.system_block}\n{END_TAG}\n\n"
-            f"{CONTEXT_TAG}\n{self.context_block}\n{END_TAG}\n\n"
-            f"{USER_TAG}\n{self.user_block}\n{END_TAG}"
+            f"{self._format_block(SYSTEM_TAG, self.system_block)}\n\n"
+            f"{self._format_block(CONTEXT_TAG, self.context_block)}\n\n"
+            f"{self._format_block(USER_TAG, self.user_block)}"
         )
 
 
@@ -37,8 +44,10 @@ class PromptSegmenter:
     clearly tagged blocks so the LLM can distinguish trusted vs untrusted content.
     """
 
-    def __init__(self, system_prompt: str = ""):
+    def __init__(self, system_prompt: str = "", guarded: bool = False) -> None:
         self.system_prompt = system_prompt
+        if guarded:
+            self.system_prompt = self.build_guarded_system_prompt()
 
     def segment(
         self,

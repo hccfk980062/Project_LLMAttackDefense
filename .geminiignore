@@ -1,0 +1,15 @@
+# 機密與環境
+.env
+.env.*
+
+# 龐大二進位檔與建置產物（極度消耗注意力與索引效能）
+data/processed/
+models/detector/checkpoints/
+docs/legacy_summaries_20260922.zip
+experiments/results/
+
+# 凍結快照與原始攻擊資料集（防止誤改與元級 Prompt Injection）
+experiments/final_results_20261206/
+data/raw/
+data/chinese_attack_set/
+data/*.json

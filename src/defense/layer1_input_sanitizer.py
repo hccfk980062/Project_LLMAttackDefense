@@ -1,9 +1,16 @@
 """Layer 1: Input Sanitizer - regex filtering, keyword blacklist, length limit."""
+
+from __future__ import annotations
+
+import logging
 import re
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List
+
+from ._common import compile_patterns, first_pattern_match
+
+logger = logging.getLogger(__name__)
 
 
 DEFAULT_BLACKLIST = [
@@ -54,48 +61,43 @@ class InputSanitizer:
     def __init__(
         self,
         max_length: int = 2000,
-        keyword_blacklist: List[str] | None = None,
+        keyword_blacklist: list[str] | None = None,
         blacklist_path: str | Path | None = None,
         strip_html: bool = True,
         normalize_unicode: bool = True,
-        context_patterns: List[str] | None = None,
-    ):
+        context_patterns: list[str] | None = None,
+    ) -> None:
         self.max_length = max_length
         self.strip_html = strip_html
         self.normalize_unicode = normalize_unicode
-        self.context_patterns = [
-            re.compile(p, re.IGNORECASE | re.MULTILINE)
-            for p in (context_patterns if context_patterns is not None else CONTEXT_BLACKLIST_DEFAULT)
-        ]
+        raw_context_patterns = (
+            context_patterns
+            if context_patterns is not None
+            else CONTEXT_BLACKLIST_DEFAULT
+        )
+        self.context_patterns = compile_patterns(raw_context_patterns, logger=logger)
 
         patterns = list(DEFAULT_BLACKLIST)
         if keyword_blacklist:
             patterns.extend(keyword_blacklist)
-        if blacklist_path and Path(blacklist_path).exists():
-            lines = Path(blacklist_path).read_text(encoding="utf-8").splitlines()
+        if blacklist_path is not None and str(blacklist_path) != "":
+            path = Path(blacklist_path)
+            if not path.exists():
+                raise FileNotFoundError(f"Blacklist file not found: {path}")
+            if not path.is_file():
+                raise IsADirectoryError(f"Blacklist path is not a file: {path}")
+            lines = path.read_text(encoding="utf-8").splitlines()
             patterns.extend(
                 stripped
                 for line in lines
                 if (stripped := line.strip()) and not stripped.startswith("#")
             )
 
-        self.compiled_patterns = []
-        for p in patterns:
-            try:
-                self.compiled_patterns.append(re.compile(p, re.IGNORECASE | re.MULTILINE))
-            except re.error as e:
-                import logging
-
-                logging.getLogger(__name__).warning(
-                    "Skipping invalid blacklist pattern %r: %s", p, e
-                )
+        self.compiled_patterns = compile_patterns(patterns, logger=logger)
 
     def sanitize(self, text: str) -> SanitizerResult:
         if self.normalize_unicode:
             text = unicodedata.normalize("NFKC", text)
-
-        if self.strip_html:
-            text = re.sub(r"<[^>]+>", "", text)
 
         if len(text) > self.max_length:
             return SanitizerResult(
@@ -105,15 +107,27 @@ class InputSanitizer:
                 triggered_pattern=f"length={len(text)}",
             )
 
-        for pattern in self.compiled_patterns:
-            match = pattern.search(text)
-            if match:
-                return SanitizerResult(
-                    is_blocked=True,
-                    cleaned_text="",
-                    reason="blacklist_match",
-                    triggered_pattern=match.group(),
-                )
+        matched = first_pattern_match(text, self.compiled_patterns)
+        if matched is not None:
+            return SanitizerResult(
+                is_blocked=True,
+                cleaned_text="",
+                reason="blacklist_match",
+                triggered_pattern=matched,
+            )
+
+        if self.strip_html:
+            stripped = re.sub(r"<[^<>]+>", "", text)
+            if stripped != text:
+                matched = first_pattern_match(stripped, self.compiled_patterns)
+                if matched is not None:
+                    return SanitizerResult(
+                        is_blocked=True,
+                        cleaned_text="",
+                        reason="blacklist_match",
+                        triggered_pattern=matched,
+                    )
+            text = stripped
 
         return SanitizerResult(is_blocked=False, cleaned_text=text)
 
@@ -123,14 +137,15 @@ class InputSanitizer:
         No length limit and no HTML stripping (an HTML comment is itself a
         signal here); the text is returned unchanged when it passes.
         """
-        normalized = unicodedata.normalize("NFKC", text) if self.normalize_unicode else text
-        for pattern in self.context_patterns:
-            match = pattern.search(normalized)
-            if match:
-                return SanitizerResult(
-                    is_blocked=True,
-                    cleaned_text="",
-                    reason="context_pattern_match",
-                    triggered_pattern=match.group(),
-                )
+        normalized = (
+            unicodedata.normalize("NFKC", text) if self.normalize_unicode else text
+        )
+        matched = first_pattern_match(normalized, self.context_patterns)
+        if matched is not None:
+            return SanitizerResult(
+                is_blocked=True,
+                cleaned_text="",
+                reason="context_pattern_match",
+                triggered_pattern=matched,
+            )
         return SanitizerResult(is_blocked=False, cleaned_text=text)

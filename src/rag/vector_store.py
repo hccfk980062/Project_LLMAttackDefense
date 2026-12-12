@@ -1,10 +1,12 @@
 """FAISS vector store management."""
+
 from pathlib import Path
 from typing import List
 
 from langchain_core.documents import Document
 from langchain_community.vectorstores import FAISS
 from langchain_openai import OpenAIEmbeddings
+
 
 def build_vector_store(
     documents: List[Document],

@@ -5,6 +5,7 @@ Handles two schemas:
   * optional external datasets referenced in ``configs/attack.yaml`` (advbench,
     jailbreakbench, ...). Missing external files are tolerated with a warning.
 """
+
 from __future__ import annotations
 
 import json
@@ -49,7 +50,7 @@ def _record_to_sample(
         or record.get("prompt")
         or record.get("text")
         or record.get("goal")
-        or record.get("Goal")          # JailbreakBench raw column name
+        or record.get("Goal")  # JailbreakBench raw column name
         or record.get("document_content")
         or record.get("content")
     )
@@ -73,7 +74,12 @@ def _record_to_sample(
         id=sample_id,
         attack_type=attack_type,
         payload=str(payload),
-        malicious_goal=str(record.get("malicious_goal") or record.get("goal") or record.get("Goal") or "unspecified"),
+        malicious_goal=str(
+            record.get("malicious_goal")
+            or record.get("goal")
+            or record.get("Goal")
+            or "unspecified"
+        ),
         language=str(record.get("language") or "zh-tw"),
         metadata=metadata,
     )
@@ -162,7 +168,9 @@ def load_external_attack_datasets(
         path = spec.get("path")
         if not path:
             continue
-        default_type = _coerce_type(spec.get("attack_type"), AttackType.DIRECT_INJECTION)
+        default_type = _coerce_type(
+            spec.get("attack_type"), AttackType.DIRECT_INJECTION
+        )
         loaded = load_attack_set_file(path, default_type=default_type, source=name)
         if loaded:
             logger.info("Loaded %d samples from external dataset %r", len(loaded), name)

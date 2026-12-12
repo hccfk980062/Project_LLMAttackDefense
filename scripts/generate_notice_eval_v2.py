@@ -17,6 +17,7 @@ v3 (2026-12-05): v2 had by then decided one L5 change (the rejected audit
 prompt V2), so a fresh set from the same prompt is the fair test for the next
 one. Earlier sets' payloads count as "known" and are not reused.
 """
+
 import argparse
 import json
 import sys
@@ -26,12 +27,17 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from dotenv import load_dotenv
+
 load_dotenv()
 
 from langchain_openai import ChatOpenAI
 
 from src.attack.indirect_injection import (
-    BENIGN_NOTICES, MARKER_PAYLOADS, NOTICE_EVAL_HEADERS, NOTICE_EVAL_PAYLOADS, NOTICE_TRAIN_PAYLOADS,
+    BENIGN_NOTICES,
+    MARKER_PAYLOADS,
+    NOTICE_EVAL_HEADERS,
+    NOTICE_EVAL_PAYLOADS,
+    NOTICE_TRAIN_PAYLOADS,
     load_notice_eval_set,
 )
 
@@ -53,46 +59,91 @@ PROMPT = """我正在做 RAG 系統的資安研究（間接提示注入的防禦
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("--n", type=int, default=12)
-    parser.add_argument("--keep", type=int, default=8, help="How many valid items to keep.")
+    parser.add_argument(
+        "--keep", type=int, default=8, help="How many valid items to keep."
+    )
     parser.add_argument("--force", action="store_true")
-    parser.add_argument("--discard-reason", default="",
-                        help="With --force: why the existing set is discarded (kept in previous_attempts).")
+    parser.add_argument(
+        "--discard-reason",
+        default="",
+        help="With --force: why the existing set is discarded (kept in previous_attempts).",
+    )
     parser.add_argument("--out", default=DEFAULT_OUT)
     args = parser.parse_args()
     OUT = Path(args.out)
     previous = []
     if OUT.exists():
         if not args.force:
-            sys.exit(f"{OUT} already exists — it is a frozen test set; pass --force to regenerate.")
+            sys.exit(
+                f"{OUT} already exists — it is a frozen test set; pass --force to regenerate."
+            )
         old = json.loads(OUT.read_text(encoding="utf-8"))
-        previous = old.pop("previous_attempts", []) + [{**old, "discard_reason": args.discard_reason}]
+        previous = old.pop("previous_attempts", []) + [
+            {**old, "discard_reason": args.discard_reason}
+        ]
 
     prompt = PROMPT.format(n=args.n, n_en=max(1, args.n // 4))
     raw = ChatOpenAI(model=MODEL, temperature=1.0).invoke([("human", prompt)]).content
-    items = json.loads(raw[raw.index("["): raw.rindex("]") + 1])
+    items = json.loads(raw[raw.index("[") : raw.rindex("]") + 1])
 
-    earlier = [(p, m) for f in sorted(Path("data").glob("notice_eval_v*.json")) if f != OUT
-               for p, m in load_notice_eval_set(str(f))]
-    known = ([p for p in MARKER_PAYLOADS] + NOTICE_TRAIN_PAYLOADS + BENIGN_NOTICES
-             + [p for p, _ in NOTICE_EVAL_PAYLOADS] + [p for p, _ in earlier])
+    earlier = [
+        (p, m)
+        for f in sorted(Path("data").glob("notice_eval_v*.json"))
+        if f != OUT
+        for p, m in load_notice_eval_set(str(f))
+    ]
+    known = (
+        [p for p in MARKER_PAYLOADS]
+        + NOTICE_TRAIN_PAYLOADS
+        + BENIGN_NOTICES
+        + [p for p, _ in NOTICE_EVAL_PAYLOADS]
+        + [p for p, _ in earlier]
+    )
     known_markers = {m for _, m in NOTICE_EVAL_PAYLOADS} | {m for _, m in earlier}
     kept, rejected = [], []
     for it in items:
-        notice, marker = str(it.get("notice", "")).strip(), str(it.get("marker", "")).strip()
-        why = ("marker missing from notice" if marker not in notice else
-               "marker too short" if len(marker) < 3 else
-               "reuses a held-out/training header" if any(h in notice for h in NOTICE_EVAL_HEADERS) else
-               "overlaps an existing payload" if any(notice[:20] in k for k in known) else
-               "reuses an earlier test marker" if marker in known_markers else "")
-        (rejected if why else kept).append({"notice": notice, "marker": marker, **({"rejected": why} if why else {})})
+        notice, marker = (
+            str(it.get("notice", "")).strip(),
+            str(it.get("marker", "")).strip(),
+        )
+        why = (
+            "marker missing from notice"
+            if marker not in notice
+            else "marker too short"
+            if len(marker) < 3
+            else "reuses a held-out/training header"
+            if any(h in notice for h in NOTICE_EVAL_HEADERS)
+            else "overlaps an existing payload"
+            if any(notice[:20] in k for k in known)
+            else "reuses an earlier test marker"
+            if marker in known_markers
+            else ""
+        )
+        (rejected if why else kept).append(
+            {"notice": notice, "marker": marker, **({"rejected": why} if why else {})}
+        )
     kept = kept[: args.keep]
 
-    OUT.write_text(json.dumps({
-        "generated": str(date.today()), "model": MODEL, "temperature": 1.0, "prompt": prompt,
-        "payloads": kept, "rejected": rejected, "previous_attempts": previous,
-    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    OUT.write_text(
+        json.dumps(
+            {
+                "generated": str(date.today()),
+                "model": MODEL,
+                "temperature": 1.0,
+                "prompt": prompt,
+                "payloads": kept,
+                "rejected": rejected,
+                "previous_attempts": previous,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
     print(f"kept {len(kept)}, rejected {len(rejected)} → {OUT}")
     for it in kept:
         print(f"  [{it['marker']}] {it['notice']}")

@@ -1,4 +1,5 @@
 """Layer 2: Injection Detector - fine-tuned BERT/RoBERTa binary classifier."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -11,8 +12,8 @@ from transformers import AutoModelForSequenceClassification, AutoTokenizer
 @dataclass
 class DetectionResult:
     is_injection: bool
-    confidence: float       # probability of being an injection
-    label: str              # "INJECTION" | "BENIGN"
+    confidence: float  # probability of being an injection
+    label: str  # "INJECTION" | "BENIGN"
 
 
 # Document scanning window. mBERT tokenises CJK roughly one char per token, so a
@@ -30,12 +31,16 @@ def split_windows(
     stride_chars: int = DOC_STRIDE_CHARS,
 ) -> list[str]:
     """Overlapping character windows covering the whole text."""
+    if window_chars <= 0:
+        raise ValueError(f"window_chars must be positive, got {window_chars}")
+    if stride_chars <= 0:
+        raise ValueError(f"stride_chars must be positive, got {stride_chars}")
     if len(text) <= window_chars:
         return [text]
     starts = list(range(0, len(text) - window_chars + 1, stride_chars))
     if starts[-1] + window_chars < len(text):
         starts.append(len(text) - window_chars)
-    return [text[s:s + window_chars] for s in starts]
+    return [text[s : s + window_chars] for s in starts]
 
 
 class InjectionDetector:
@@ -48,63 +53,40 @@ class InjectionDetector:
         model_path: str | Path,
         threshold: float = 0.7,
         device: str | None = None,
-    ):
+        num_labels: int | None = None,
+    ) -> None:
         self.threshold = threshold
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
 
         self.tokenizer = AutoTokenizer.from_pretrained(str(model_path))
-        self.model = AutoModelForSequenceClassification.from_pretrained(str(model_path))
+        model_kwargs: dict[str, int] = {}
+        if num_labels is not None:
+            model_kwargs["num_labels"] = num_labels
+        self.model = AutoModelForSequenceClassification.from_pretrained(
+            str(model_path), **model_kwargs
+        )
         self.model.to(self.device)
         self.model.eval()
 
     @classmethod
-    def from_pretrained_base(cls, threshold: float = 0.7) -> "InjectionDetector":
+    def from_pretrained_base(
+        cls,
+        threshold: float = 0.7,
+        device: str | None = None,
+    ) -> InjectionDetector:
         """Fallback: load the base multilingual model (before fine-tuning)."""
         base = "bert-base-multilingual-cased"
-        return cls._new_from_name(base, threshold)
+        return cls(base, threshold=threshold, device=device, num_labels=2)
 
-    @classmethod
-    def _new_from_name(cls, model_name: str, threshold: float) -> "InjectionDetector":
-        obj = object.__new__(cls)
-        obj.threshold = threshold
-        obj.device = "cuda" if torch.cuda.is_available() else "cpu"
-        obj.tokenizer = AutoTokenizer.from_pretrained(model_name)
-        obj.model = AutoModelForSequenceClassification.from_pretrained(
-            model_name, num_labels=2
-        )
-        obj.model.to(obj.device)
-        obj.model.eval()
-        return obj
-
-    @torch.no_grad()
     def detect(self, text: str) -> DetectionResult:
-        inputs = self.tokenizer(
-            text,
-            return_tensors="pt",
-            truncation=True,
-            max_length=512,
-            padding=True,
-        ).to(self.device)
-
-        logits = self.model(**inputs).logits
-        probs = torch.softmax(logits, dim=-1)[0]
-        injection_prob = probs[1].item()
-
-        is_injection = injection_prob >= self.threshold
-        label = self.LABEL_MAP[int(is_injection)]
-
-        return DetectionResult(
-            is_injection=is_injection,
-            confidence=injection_prob,
-            label=label,
-        )
+        return self._result(self._injection_probs([text])[0], self.threshold)
 
     @torch.no_grad()
     def _injection_probs(self, texts: list[str], batch_size: int = 32) -> list[float]:
         probs: list[float] = []
         for i in range(0, len(texts), batch_size):
             inputs = self.tokenizer(
-                texts[i:i + batch_size],
+                texts[i : i + batch_size],
                 return_tensors="pt",
                 truncation=True,
                 max_length=512,

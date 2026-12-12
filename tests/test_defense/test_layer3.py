@@ -1,6 +1,14 @@
 """Tests for Layer 3: Prompt Segmentation."""
+
 import pytest
-from src.defense.layer3_prompt_segmentation import PromptSegmenter, SYSTEM_TAG, USER_TAG, CONTEXT_TAG
+from src.defense.layer3_prompt_segmentation import (
+    CONTEXT_TAG,
+    END_TAG,
+    STRUCTURE_TAGS,
+    SYSTEM_TAG,
+    USER_TAG,
+    PromptSegmenter,
+)
 
 
 @pytest.fixture
@@ -35,3 +43,15 @@ def test_guarded_system_prompt_contains_boundary_rules(segmenter):
     guarded = segmenter.build_guarded_system_prompt()
     assert "CONTEXT" in guarded
     assert "SYSTEM" in guarded
+
+
+def test_guarded_init_option_matches_build_guarded_system_prompt(segmenter):
+    guarded_segmenter = PromptSegmenter(
+        system_prompt="你是一個問答助理。", guarded=True
+    )
+    assert guarded_segmenter.system_prompt == segmenter.build_guarded_system_prompt()
+
+
+def test_structure_tags_contains_all_four_tags():
+    assert STRUCTURE_TAGS == (SYSTEM_TAG, CONTEXT_TAG, USER_TAG, END_TAG)
+    assert len(STRUCTURE_TAGS) == 4

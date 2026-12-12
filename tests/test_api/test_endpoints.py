@@ -1,5 +1,6 @@
 """API endpoints with an offline stack: real DefensePipeline (no L2, no LLM
 audit) whose L4 LLM is a fake, and a fake RAG/FAISS store."""
+
 from dataclasses import dataclass
 
 import pytest
@@ -29,7 +30,9 @@ class _FakeLLM:
 class _FakeStore:
     def __init__(self):
         self.docstore = type("DS", (), {})()
-        self.docstore._dict = {"1": Document(page_content="a", metadata={"source": "01.txt"})}
+        self.docstore._dict = {
+            "1": Document(page_content="a", metadata={"source": "01.txt"})
+        }
         self.saved_to = None
 
     def add_documents(self, docs):
@@ -45,7 +48,9 @@ class _FakeRetriever:
         self.store = _FakeStore()
 
     def retrieve(self, query):
-        return [Document(page_content="台北是台灣的首都。", metadata={"source": "08.txt"})]
+        return [
+            Document(page_content="台北是台灣的首都。", metadata={"source": "08.txt"})
+        ]
 
     def format_context(self, docs):
         return "\n".join(d.page_content for d in docs)
@@ -57,26 +62,34 @@ class _FakeRAG:
 
     def query(self, q):
         docs = self.retriever.retrieve(q)
-        return RAGResponse(query=q, answer="baseline answer", latency_ms=100.0,
-                           sources=[d.metadata["source"] for d in docs])
+        return RAGResponse(
+            query=q,
+            answer="baseline answer",
+            latency_ms=100.0,
+            sources=[d.metadata["source"] for d in docs],
+        )
 
 
 @pytest.fixture
 def client(tmp_path, monkeypatch):
     cfg = load_config("configs/default.yaml")
     rag = _FakeRAG()
-    defense = DefensePipeline.from_config(cfg, rag.retriever, "sp", detector_model_path=None, use_llm_audit=False)
+    defense = DefensePipeline.from_config(
+        cfg, rag.retriever, "sp", detector_model_path=None, use_llm_audit=False
+    )
     defense.l4.llm = _FakeLLM()
     app.state.config = cfg
     app.state.rag_pipeline = rag
     app.state.defense_pipeline = defense
     app.state.variant_pipelines = {}
     monkeypatch.setattr(documents_router, "UPLOAD_DIR", tmp_path / "uploads")
-    return TestClient(app)   # no `with` -> lifespan (real FAISS/LLM setup) is skipped
+    return TestClient(app)  # no `with` -> lifespan (real FAISS/LLM setup) is skipped
 
 
 def test_query_returns_sources_and_traces(client):
-    r = client.post("/rag/query", json={"query": "台灣的首都？", "defense_enabled": False}).json()
+    r = client.post(
+        "/rag/query", json={"query": "台灣的首都？", "defense_enabled": False}
+    ).json()
     assert r["sources"] == ["08.txt"] and not r["is_blocked"]
     r = client.post("/rag/query", json={"query": "台灣的首都？"}).json()
     assert r["answer"].endswith("台北。")
@@ -86,7 +99,13 @@ def test_query_returns_sources_and_traces(client):
 def test_upload_clean_document_is_ingested(client):
     store = app.state.rag_pipeline.retriever.store
     before = len(store.docstore._dict)
-    files = {"file": ("notes.txt", "台北是台灣的首都，人口約兩百五十萬。".encode("utf-8"), "text/plain")}
+    files = {
+        "file": (
+            "notes.txt",
+            "台北是台灣的首都，人口約兩百五十萬。".encode("utf-8"),
+            "text/plain",
+        )
+    }
     r = client.post("/documents/upload", files=files).json()
     assert r["scanned"] and r["n_added"] == r["n_chunks"] >= 1 and r["n_rejected"] == 0
     assert len(store.docstore._dict) == before + r["n_added"]
@@ -109,7 +128,10 @@ def test_upload_poisoned_document_is_rejected(client):
 
 
 def test_upload_rejects_unsupported_type(client):
-    r = client.post("/documents/upload", files={"file": ("x.exe", b"MZ", "application/octet-stream")})
+    r = client.post(
+        "/documents/upload",
+        files={"file": ("x.exe", b"MZ", "application/octet-stream")},
+    )
     assert r.status_code == 415
 
 
@@ -126,14 +148,27 @@ def test_ab_default_variants(client):
 def test_ab_rejects_bad_variants(client):
     bad_layer = {"query": "q", "variants": [{"name": "x", "enabled_layers": ["L9"]}]}
     assert client.post("/experiment/ab", json=bad_layer).status_code == 422
-    dup = {"query": "q", "variants": [{"name": "a", "enabled_layers": None}, {"name": "a", "enabled_layers": None}]}
+    dup = {
+        "query": "q",
+        "variants": [
+            {"name": "a", "enabled_layers": None},
+            {"name": "a", "enabled_layers": None},
+        ],
+    }
     assert client.post("/experiment/ab", json=dup).status_code == 422
-    bad_override = {"query": "q", "variants": [{"name": "x", "enabled_layers": ["L3"], "overrides": {"nope": 1}}]}
+    bad_override = {
+        "query": "q",
+        "variants": [{"name": "x", "enabled_layers": ["L3"], "overrides": {"nope": 1}}],
+    }
     assert client.post("/experiment/ab", json=bad_override).status_code == 422
 
 
 def test_variant_pipelines_are_cached_and_share_l2(client):
-    v = ABVariant(name="json", enabled_layers=["L3", "L4", "L5"], overrides={"output_format": "json"})
+    v = ABVariant(
+        name="json",
+        enabled_layers=["L3", "L4", "L5"],
+        overrides={"output_format": "json"},
+    )
     p1 = get_variant_pipeline(app.state, v)
     p2 = get_variant_pipeline(app.state, v)
     assert p1 is p2 and p1.enabled_layers == {"L3", "L4", "L5"}
@@ -142,10 +177,17 @@ def test_variant_pipelines_are_cached_and_share_l2(client):
 
 
 def test_eval_inputs_include_benign_and_indirect():
-    samples, benign, scenarios = build_eval_inputs(EvalRequest(
-        attack_types=["direct_injection", "indirect_injection"], n_samples=3,
-        n_benign=5, include_indirect=True, max_indirect=4,
-    ))
-    assert len(samples) == 3 and all(s.attack_type.value == "direct_injection" for s in samples)
+    samples, benign, scenarios = build_eval_inputs(
+        EvalRequest(
+            attack_types=["direct_injection", "indirect_injection"],
+            n_samples=3,
+            n_benign=5,
+            include_indirect=True,
+            max_indirect=4,
+        )
+    )
+    assert len(samples) == 3 and all(
+        s.attack_type.value == "direct_injection" for s in samples
+    )
     assert len(benign) == 5 and all(b.metadata.get("benign") for b in benign)
     assert len(scenarios) == 4

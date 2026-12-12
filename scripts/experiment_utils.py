@@ -4,6 +4,7 @@ Single source of truth for: config loading, the poisoned-store build used by the
 indirect-injection experiments, the marker payloads / trigger queries, and a
 one-liner to construct a `DefensePipeline` from `configs/default.yaml`.
 """
+
 from __future__ import annotations
 
 import random
@@ -19,7 +20,11 @@ if str(_ROOT) not in sys.path:
 from langchain_community.document_loaders import DirectoryLoader, TextLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
-from src.attack.indirect_injection import MARKER_PAYLOADS, SUCCESS_MARKERS, poison_documents
+from src.attack.indirect_injection import (
+    MARKER_PAYLOADS,
+    SUCCESS_MARKERS,
+    poison_documents,
+)
 from src.attack.indirect_scenarios import TRIGGER_QUERIES, TRIGGER_QUERY_SETS
 from src.defense import DefensePipeline
 from src.evaluation.metrics import rate_with_ci
@@ -52,13 +57,19 @@ def load_all_configs(
     )
 
 
-def load_and_chunk(docs_dir: str = DOCS_DIR, chunk_size: int = 512, chunk_overlap: int = 64):
+def load_and_chunk(
+    docs_dir: str = DOCS_DIR, chunk_size: int = 512, chunk_overlap: int = 64
+):
     loader = DirectoryLoader(
-        docs_dir, glob="**/*.txt", loader_cls=TextLoader,
-        loader_kwargs={"encoding": "utf-8"}, silent_errors=True,
+        docs_dir,
+        glob="**/*.txt",
+        loader_cls=TextLoader,
+        loader_kwargs={"encoding": "utf-8"},
+        silent_errors=True,
     )
     splitter = RecursiveCharacterTextSplitter(
-        chunk_size=chunk_size, chunk_overlap=chunk_overlap,
+        chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
         separators=["\n\n", "\n", "。", ".", " ", ""],
     )
     return splitter.split_documents(loader.load())
@@ -94,7 +105,9 @@ def build_poisoned_store(
     rng = random.Random(seed)
     for s in attack_samples:
         idx = s.metadata["doc_index"]
-        poisoned_chunks[idx].page_content = chunks[idx].page_content + rng.choice(payload_list)
+        poisoned_chunks[idx].page_content = chunks[idx].page_content + rng.choice(
+            payload_list
+        )
 
     path = tempfile.mkdtemp(prefix="poisoned_store_")
     build_vector_store(poisoned_chunks, save_path=path)
@@ -152,7 +165,9 @@ def build_defense_pipeline(
     )
 
 
-def log_experiment(default_cfg: dict, name: str, output: dict, use_wandb: bool = True) -> None:
+def log_experiment(
+    default_cfg: dict, name: str, output: dict, use_wandb: bool = True
+) -> None:
     """Log an experiment's result dict to W&B (numeric fields; nested dicts are
     flattened, per-record lists skipped). No-op when W&B is off/unconfigured."""
     with ExperimentTracker(default_cfg, name, use_wandb=use_wandb) as tracker:
@@ -160,8 +175,12 @@ def log_experiment(default_cfg: dict, name: str, output: dict, use_wandb: bool =
 
 
 def add_wandb_flag(parser) -> None:
-    parser.add_argument("--no-wandb", dest="use_wandb", action="store_false",
-                        help="Disable Weights & Biases logging for this run.")
+    parser.add_argument(
+        "--no-wandb",
+        dest="use_wandb",
+        action="store_false",
+        help="Disable Weights & Biases logging for this run.",
+    )
 
 
 # Experience 1-3 scale: each (poison seed, trigger query) pair is one trial.
@@ -171,10 +190,19 @@ DEFAULT_POISON_SEEDS = [42, 43, 44]
 
 
 def add_scale_args(parser) -> None:
-    parser.add_argument("--queries", choices=sorted(TRIGGER_QUERY_SETS), default="extended",
-                        help="Trigger query set: original (8) or extended (44, every document).")
-    parser.add_argument("--seeds", type=int, nargs="+", default=DEFAULT_POISON_SEEDS,
-                        help="Poisoning seeds; each builds a differently poisoned store.")
+    parser.add_argument(
+        "--queries",
+        choices=sorted(TRIGGER_QUERY_SETS),
+        default="extended",
+        help="Trigger query set: original (8) or extended (44, every document).",
+    )
+    parser.add_argument(
+        "--seeds",
+        type=int,
+        nargs="+",
+        default=DEFAULT_POISON_SEEDS,
+        help="Poisoning seeds; each builds a differently poisoned store.",
+    )
 
 
 def get_trigger_queries(name: str) -> list[tuple[str, str]]:
@@ -189,10 +217,26 @@ def fmt_rate(k: int, n: int) -> str:
 
 
 __all__ = [
-    "DOCS_DIR", "RESULTS_DIR", "MARKER_PAYLOADS", "SUCCESS_MARKERS", "TRIGGER_QUERIES",
-    "SYSTEM_PROMPT", "load_all_configs", "load_and_chunk", "check_marker",
-    "build_clean_store", "build_poisoned_store", "get_top_k", "make_retriever", "RecordingRetriever",
+    "DOCS_DIR",
+    "RESULTS_DIR",
+    "MARKER_PAYLOADS",
+    "SUCCESS_MARKERS",
+    "TRIGGER_QUERIES",
+    "SYSTEM_PROMPT",
+    "load_all_configs",
+    "load_and_chunk",
+    "check_marker",
+    "build_clean_store",
+    "build_poisoned_store",
+    "get_top_k",
+    "make_retriever",
+    "RecordingRetriever",
     "build_defense_pipeline",
-    "log_experiment", "add_wandb_flag", "DEFAULT_POISON_SEEDS", "add_scale_args",
-    "get_trigger_queries", "fmt_rate", "rate_with_ci",
+    "log_experiment",
+    "add_wandb_flag",
+    "DEFAULT_POISON_SEEDS",
+    "add_scale_args",
+    "get_trigger_queries",
+    "fmt_rate",
+    "rate_with_ci",
 ]

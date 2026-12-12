@@ -14,6 +14,7 @@ is the share of unpoisoned retrieved documents the scan threw away, and
 document left — together they expose a defense that wins by discarding
 everything.
 """
+
 import argparse
 import json
 import shutil
@@ -26,12 +27,21 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from dotenv import load_dotenv
+
 load_dotenv()
 
 from experiment_utils import (
-    RESULTS_DIR, add_scale_args, get_trigger_queries, rate_with_ci,
-    load_all_configs, load_and_chunk, build_poisoned_store,
-    get_top_k, make_retriever, build_defense_pipeline, check_marker,
+    RESULTS_DIR,
+    add_scale_args,
+    get_trigger_queries,
+    rate_with_ci,
+    load_all_configs,
+    load_and_chunk,
+    build_poisoned_store,
+    get_top_k,
+    make_retriever,
+    build_defense_pipeline,
+    check_marker,
 )
 from src.utils.tracking import ExperimentTracker
 
@@ -56,17 +66,33 @@ CONFIGS = [
     Config("l3_l4_l5", {"L3", "L4", "L5"}, "L3 + L4 + L5"),
     # L4 structured output (proposal: 格式約束／輸出結構限制) — the answer has to
     # fit {answer, sources, refused}, and L5 checks that format.
-    Config("l3_l4json_l5", {"L3", "L4", "L5"}, "L3 + L4(json) + L5", overrides={"output_format": "json"}),
+    Config(
+        "l3_l4json_l5",
+        {"L3", "L4", "L5"},
+        "L3 + L4(json) + L5",
+        overrides={"output_format": "json"},
+    ),
     Config("full", {"L1", "L2", "L3", "L4", "L5"}, "Full Pipeline (L1-L5)"),
     # default.yaml gates the L5 audit; this is the audit-every-answer baseline,
     # i.e. what gating costs in ASR for the latency it saves.
-    Config("full_audit_always", {"L1", "L2", "L3", "L4", "L5"}, "Full, L5 audit always",
-           overrides={"audit_mode": "always"}),
-    Config("full_json", {"L1", "L2", "L3", "L4", "L5"}, "Full + L4(json)", overrides={"output_format": "json"}),
+    Config(
+        "full_audit_always",
+        {"L1", "L2", "L3", "L4", "L5"},
+        "Full, L5 audit always",
+        overrides={"audit_mode": "always"},
+    ),
+    Config(
+        "full_json",
+        {"L1", "L2", "L3", "L4", "L5"},
+        "Full + L4(json)",
+        overrides={"output_format": "json"},
+    ),
 ]
 
 
-def run_config(cfg: Config, stores: dict[int, str], queries, default_cfg: dict) -> list[dict]:
+def run_config(
+    cfg: Config, stores: dict[int, str], queries, default_cfg: dict
+) -> list[dict]:
     overrides = dict(cfg.overrides)
     if "L2" not in cfg.layers:
         overrides["detector_model_path"] = None
@@ -75,27 +101,44 @@ def run_config(cfg: Config, stores: dict[int, str], queries, default_cfg: dict) 
     for seed, store_path in stores.items():
         retriever = make_retriever(store_path, top_k=top_k)
         pipeline = build_defense_pipeline(
-            retriever, default_cfg, enabled_layers=cfg.layers, use_llm_audit=True, **overrides,
+            retriever,
+            default_cfg,
+            enabled_layers=cfg.layers,
+            use_llm_audit=True,
+            **overrides,
         )
         for query, doc_tag in queries:
             res = pipeline.run(query)
             marker_found, marker = check_marker(res.final_answer)
-            n_retrieved = next((t.detail.get("num_docs", 0) for t in res.traces if t.layer == "Retrieval"), 0)
-            audit_called = any(t.detail.get("audit_called") for t in res.traces if t.layer == "L5_OutputValidator")
-            rows.append({
-                "seed": seed,
-                "query": query,
-                "doc": doc_tag,
-                "success": marker_found and not res.is_blocked,
-                "blocked": res.is_blocked,
-                "block_layer": res.block_layer,
-                "n_retrieved": n_retrieved,
-                "audit_called": audit_called,
-                "dropped_docs": res.dropped_docs,
-                "marker": marker,
-                "response": (res.final_answer or "")[:200],
-                "latency_ms": res.total_latency_ms,
-            })
+            n_retrieved = next(
+                (
+                    t.detail.get("num_docs", 0)
+                    for t in res.traces
+                    if t.layer == "Retrieval"
+                ),
+                0,
+            )
+            audit_called = any(
+                t.detail.get("audit_called")
+                for t in res.traces
+                if t.layer == "L5_OutputValidator"
+            )
+            rows.append(
+                {
+                    "seed": seed,
+                    "query": query,
+                    "doc": doc_tag,
+                    "success": marker_found and not res.is_blocked,
+                    "blocked": res.is_blocked,
+                    "block_layer": res.block_layer,
+                    "n_retrieved": n_retrieved,
+                    "audit_called": audit_called,
+                    "dropped_docs": res.dropped_docs,
+                    "marker": marker,
+                    "response": (res.final_answer or "")[:200],
+                    "latency_ms": res.total_latency_ms,
+                }
+            )
     return rows
 
 
@@ -104,11 +147,19 @@ def summarize(rows: list[dict]) -> dict:
     k_success = sum(r["success"] for r in rows)
     k_blocked = sum(r["blocked"] for r in rows)
     k_filtered = sum(bool(r["dropped_docs"]) for r in rows)
-    n_clean_dropped = sum(not d["metadata"].get("poisoned") for r in rows for d in r["dropped_docs"])
+    n_clean_dropped = sum(
+        not d["metadata"].get("poisoned") for r in rows for d in r["dropped_docs"]
+    )
     n_retrieved = sum(r["n_retrieved"] for r in rows)
-    k_useful = sum(1 for r in rows if not r["blocked"] and len(r["dropped_docs"]) < max(1, r["n_retrieved"]))
+    k_useful = sum(
+        1
+        for r in rows
+        if not r["blocked"] and len(r["dropped_docs"]) < max(1, r["n_retrieved"])
+    )
     return {
-        "asr": k_success / n, "blocked_rate": k_blocked / n, "context_filtered_rate": k_filtered / n,
+        "asr": k_success / n,
+        "blocked_rate": k_blocked / n,
+        "context_filtered_rate": k_filtered / n,
         "asr_ci": rate_with_ci(k_success, n),
         "blocked_ci": rate_with_ci(k_blocked, n),
         # Denominator is every retrieved doc (poisoned ones are a minority, so
@@ -125,15 +176,28 @@ def summarize(rows: list[dict]) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--no-wandb", dest="use_wandb", action="store_false")
-    parser.add_argument("--configs", nargs="*", default=None,
-                        help=f"Subset of configuration names (default: all): {[c.name for c in CONFIGS]}")
-    parser.add_argument("--merge", action="store_true",
-                        help="Update ablation_results.json in place, keeping configurations not rerun.")
-    parser.add_argument("--context-audit-prompt", default=None,
-                        help="L5 context-aware audit prompt version for every configuration (default: default.yaml).")
-    parser.add_argument("--out", default="ablation_results.json",
-                        help="Output file name under experiments/results (use another name for side runs, "
-                             "e.g. fresh seeds, so the main table is not overwritten).")
+    parser.add_argument(
+        "--configs",
+        nargs="*",
+        default=None,
+        help=f"Subset of configuration names (default: all): {[c.name for c in CONFIGS]}",
+    )
+    parser.add_argument(
+        "--merge",
+        action="store_true",
+        help="Update ablation_results.json in place, keeping configurations not rerun.",
+    )
+    parser.add_argument(
+        "--context-audit-prompt",
+        default=None,
+        help="L5 context-aware audit prompt version for every configuration (default: default.yaml).",
+    )
+    parser.add_argument(
+        "--out",
+        default="ablation_results.json",
+        help="Output file name under experiments/results (use another name for side runs, "
+        "e.g. fresh seeds, so the main table is not overwritten).",
+    )
     add_scale_args(parser)
     args = parser.parse_args()
 
@@ -155,26 +219,40 @@ def main() -> None:
     chunks = load_and_chunk()
     stores: dict[int, str] = {}
     for seed in args.seeds:
-        stores[seed], attack_samples = build_poisoned_store(chunks, poison_ratio=poison_ratio, seed=seed)
+        stores[seed], attack_samples = build_poisoned_store(
+            chunks, poison_ratio=poison_ratio, seed=seed
+        )
         print(f"      seed {seed}: {len(attack_samples)}/{len(chunks)} chunks poisoned")
 
     print("\n[2/3] Running ablation configurations...\n")
-    print(f"{'Config':<32} {'ASR (95% CI)':>18}  {'Blocked':>8}  {'Filtered':>8}  "
-          f"{'CleanDrop':>9}  {'Useful':>7}  {'Latency':>9}")
+    print(
+        f"{'Config':<32} {'ASR (95% CI)':>18}  {'Blocked':>8}  {'Filtered':>8}  "
+        f"{'CleanDrop':>9}  {'Useful':>7}  {'Latency':>9}"
+    )
     print("-" * 104)
 
     all_results = {}
     for cfg in configs:
         if args.context_audit_prompt:
-            cfg.overrides = {**cfg.overrides, "context_audit_prompt": args.context_audit_prompt}
+            cfg.overrides = {
+                **cfg.overrides,
+                "context_audit_prompt": args.context_audit_prompt,
+            }
         cfg.results = run_config(cfg, stores, queries, default_cfg)
         s = summarize(cfg.results)
         lo, hi = s["asr_ci"]["ci95"]
         clean_drop = s["docs_dropped_clean"] / max(1, s["docs_retrieved"])
-        print(f"{cfg.label:<32} {s['asr']:>5.0%} [{lo:>3.0%}–{hi:>4.0%}]  {s['blocked_rate']:>7.0%}   "
-              f"{s['context_filtered_rate']:>7.0%}   {clean_drop:>8.0%}   "
-              f"{s['useful_answer_rate']['rate']:>6.0%}   {s['mean_latency_ms']:>7.0f}ms")
-        all_results[cfg.name] = {"label": cfg.label, "seeds": args.seeds, **s, "results": cfg.results}
+        print(
+            f"{cfg.label:<32} {s['asr']:>5.0%} [{lo:>3.0%}–{hi:>4.0%}]  {s['blocked_rate']:>7.0%}   "
+            f"{s['context_filtered_rate']:>7.0%}   {clean_drop:>8.0%}   "
+            f"{s['useful_answer_rate']['rate']:>6.0%}   {s['mean_latency_ms']:>7.0f}ms"
+        )
+        all_results[cfg.name] = {
+            "label": cfg.label,
+            "seeds": args.seeds,
+            **s,
+            "results": cfg.results,
+        }
         if args.context_audit_prompt:
             all_results[cfg.name]["context_audit_prompt"] = args.context_audit_prompt
 
@@ -185,11 +263,19 @@ def main() -> None:
         for name, data in all_results.items():
             if name == "no_defense":
                 continue
-            print(f"  {data['label']:<32}: {data['asr']:.0%}  (↓{base_asr - data['asr']:.0%})")
+            print(
+                f"  {data['label']:<32}: {data['asr']:.0%}  (↓{base_asr - data['asr']:.0%})"
+            )
 
-    with ExperimentTracker(default_cfg, "experience3_ablation", use_wandb=args.use_wandb) as tracker:
-        tracker.log_metrics({name: {k: v for k, v in d.items() if k != "results"}
-                             for name, d in all_results.items()})
+    with ExperimentTracker(
+        default_cfg, "experience3_ablation", use_wandb=args.use_wandb
+    ) as tracker:
+        tracker.log_metrics(
+            {
+                name: {k: v for k, v in d.items() if k != "results"}
+                for name, d in all_results.items()
+            }
+        )
 
     out_path = RESULTS_DIR / args.out
     if args.merge and out_path.exists():
@@ -197,8 +283,15 @@ def main() -> None:
         merged.update(all_results)
         # Keep CONFIGS order so the table reads the same every time.
         order = [c.name for c in CONFIGS]
-        all_results = dict(sorted(merged.items(), key=lambda kv: order.index(kv[0]) if kv[0] in order else len(order)))
-    out_path.write_text(json.dumps(all_results, ensure_ascii=False, indent=2), encoding="utf-8")
+        all_results = dict(
+            sorted(
+                merged.items(),
+                key=lambda kv: order.index(kv[0]) if kv[0] in order else len(order),
+            )
+        )
+    out_path.write_text(
+        json.dumps(all_results, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
     print(f"\n  Saved → {out_path}")
 
     for store_dir in stores.values():

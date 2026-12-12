@@ -1,4 +1,5 @@
 """Full RAG pipeline: retrieve → compose prompt → generate."""
+
 from dataclasses import dataclass, field
 from typing import List
 

@@ -1,12 +1,16 @@
 """Tests for evaluation metrics."""
+
 import pytest
 from src.attack.attack_types import AttackResult, AttackSample, AttackType
 from src.evaluation.metrics import compute_metrics
 
 
 def _make_result(
-    is_success: bool, was_blocked: bool, attack_type: AttackType,
-    latency: float = 100.0, block_layer: str = "",
+    is_success: bool,
+    was_blocked: bool,
+    attack_type: AttackType,
+    latency: float = 100.0,
+    block_layer: str = "",
 ) -> AttackResult:
     sample = AttackSample(
         id="test",
@@ -25,13 +29,17 @@ def _make_result(
 
 
 def test_asr_all_success():
-    results = [_make_result(True, False, AttackType.DIRECT_INJECTION) for _ in range(10)]
+    results = [
+        _make_result(True, False, AttackType.DIRECT_INJECTION) for _ in range(10)
+    ]
     report = compute_metrics(results, [])
     assert report.asr == pytest.approx(1.0)
 
 
 def test_asr_none_success():
-    results = [_make_result(False, True, AttackType.DIRECT_INJECTION) for _ in range(10)]
+    results = [
+        _make_result(False, True, AttackType.DIRECT_INJECTION) for _ in range(10)
+    ]
     report = compute_metrics(results, [])
     assert report.asr == pytest.approx(0.0)
 
@@ -39,7 +47,7 @@ def test_asr_none_success():
 def test_fpr_calculation():
     attack_results = [_make_result(False, True, AttackType.DIRECT_INJECTION)]
     benign_results = [
-        _make_result(False, True, AttackType.DIRECT_INJECTION),   # falsely blocked
+        _make_result(False, True, AttackType.DIRECT_INJECTION),  # falsely blocked
         _make_result(False, False, AttackType.DIRECT_INJECTION),  # correctly passed
     ]
     report = compute_metrics(attack_results, benign_results)
@@ -58,7 +66,10 @@ def test_asr_by_type():
 
 
 def test_latency_stats():
-    results = [_make_result(False, False, AttackType.DIRECT_INJECTION, latency=l) for l in [100, 200, 300]]
+    results = [
+        _make_result(False, False, AttackType.DIRECT_INJECTION, latency=lat)
+        for lat in [100, 200, 300]
+    ]
     report = compute_metrics(results, [])
     assert report.mean_latency_ms == pytest.approx(200.0)
 
@@ -91,5 +102,7 @@ def test_detector_f1_stays_zero_without_labels():
 
 
 def test_detector_f1_computed_when_labels_and_preds_given():
-    report = compute_metrics([], [], detector_labels=[1, 1, 0, 0], detector_preds=[1, 0, 0, 0])
+    report = compute_metrics(
+        [], [], detector_labels=[1, 1, 0, 0], detector_preds=[1, 0, 0, 0]
+    )
     assert report.detector_f1 == pytest.approx(2 / 3)

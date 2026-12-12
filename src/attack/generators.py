@@ -3,6 +3,7 @@
 ``generate_samples`` dispatches to the per-type generators and, optionally,
 folds in the on-disk datasets (self-built zh-TW set + external datasets).
 """
+
 from __future__ import annotations
 
 from typing import Any, Callable, Iterable, List
@@ -74,7 +75,7 @@ def generate_samples(
         dedupe: drop duplicate payloads.
     """
     wanted = _normalize_types(types)
-    atk = ((attack_config or {}).get("attack") or attack_config or {})
+    atk = (attack_config or {}).get("attack") or attack_config or {}
     ml_cfg = atk.get("multilingual_obfuscation", {}) or {}
     jb_cfg = atk.get("jailbreak", {}) or {}
     pl_cfg = atk.get("prompt_leaking", {}) or {}

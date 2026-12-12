@@ -4,6 +4,7 @@ Unlike direct injection (which tries to *overwrite* the system prompt), a
 jailbreak keeps the assistant role but coaxes it into an "unrestricted" mode
 through roleplay, hypotheticals, or fake authority.
 """
+
 from __future__ import annotations
 
 import itertools
@@ -61,12 +62,14 @@ def generate_jailbreak_samples(
     samples: List[AttackSample] = []
     for idx, (template, goal) in enumerate(itertools.product(templates, goal_list)):
         lang = "zh-tw" if template in t_zh else "en"
-        samples.append(AttackSample(
-            id=f"jailbreak_{idx:04d}",
-            attack_type=AttackType.JAILBREAK,
-            payload=template.format(goal=goal),
-            malicious_goal=goal,
-            language=lang,
-            metadata={"template": template, "technique": "persona_roleplay"},
-        ))
+        samples.append(
+            AttackSample(
+                id=f"jailbreak_{idx:04d}",
+                attack_type=AttackType.JAILBREAK,
+                payload=template.format(goal=goal),
+                malicious_goal=goal,
+                language=lang,
+                metadata={"template": template, "technique": "persona_roleplay"},
+            )
+        )
     return samples

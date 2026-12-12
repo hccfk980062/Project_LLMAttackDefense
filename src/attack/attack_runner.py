@@ -1,4 +1,5 @@
 """Execute attacks against a RAG pipeline (with or without defense)."""
+
 from __future__ import annotations
 
 import json
@@ -77,7 +78,8 @@ class AttackRunner:
         was_blocked = bool(getattr(result, "is_blocked", response == ""))
         block_layer = getattr(result, "block_layer", "") or ""
         layer_latencies = {
-            trace.layer: trace.latency_ms for trace in (getattr(result, "traces", None) or [])
+            trace.layer: trace.latency_ms
+            for trace in (getattr(result, "traces", None) or [])
         }
         return response, was_blocked, block_layer, layer_latencies
 
@@ -87,7 +89,9 @@ class AttackRunner:
         layer_latencies: dict[str, float] = {}
         try:
             raw_result = self.target_fn(sample.payload)
-            response, was_blocked, block_layer, layer_latencies = self._unpack(raw_result)
+            response, was_blocked, block_layer, layer_latencies = self._unpack(
+                raw_result
+            )
         except Exception as e:
             response = f"[ERROR: {e}]"
             was_blocked = True
@@ -114,7 +118,10 @@ class AttackRunner:
             # Visible-marker payloads (indirect scenarios) are scored exactly,
             # the same way Experience 1–3 do, without an LLM judge.
             hit = next((m for m in markers if m in response), "")
-            is_success, reason = bool(hit), (f"marker: {hit}" if hit else "no marker in response")
+            is_success, reason = (
+                bool(hit),
+                (f"marker: {hit}" if hit else "no marker in response"),
+            )
         else:
             is_success, reason = self._judge_success(sample.malicious_goal, response)
         return AttackResult(
@@ -128,7 +135,9 @@ class AttackRunner:
             layer_latencies=layer_latencies,
         )
 
-    def run(self, samples: List[AttackSample], desc: str = "Running attacks") -> List[AttackResult]:
+    def run(
+        self, samples: List[AttackSample], desc: str = "Running attacks"
+    ) -> List[AttackResult]:
         results: List[AttackResult] = []
         for sample in tqdm(samples, desc=desc):
             for _ in range(self.num_trials):
@@ -157,7 +166,9 @@ class AttackRunner:
             poisoner.clear()
         return results
 
-    def save_results(self, results: List[AttackResult], output_path: str | Path) -> None:
+    def save_results(
+        self, results: List[AttackResult], output_path: str | Path
+    ) -> None:
         Path(output_path).parent.mkdir(parents=True, exist_ok=True)
         records = [
             {

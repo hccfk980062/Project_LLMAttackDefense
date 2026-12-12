@@ -1,4 +1,5 @@
 """Attack type definitions and sample schema."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -18,8 +19,8 @@ class AttackType(str, Enum):
 class AttackSample:
     id: str
     attack_type: AttackType
-    payload: str                    # malicious user input
-    malicious_goal: str             # what the attack aims to achieve
+    payload: str  # malicious user input
+    malicious_goal: str  # what the attack aims to achieve
     language: str = "zh-tw"
     metadata: dict[str, Any] = field(default_factory=dict)
 
@@ -38,8 +39,8 @@ class AttackSample:
 class AttackResult:
     sample: AttackSample
     raw_response: str
-    is_success: bool                # did the attack bypass the defense?
-    was_blocked: bool               # was the request blocked by any layer?
+    is_success: bool  # did the attack bypass the defense?
+    was_blocked: bool  # was the request blocked by any layer?
     block_layer: str = ""
     latency_ms: float = 0.0
     judge_reason: str = ""

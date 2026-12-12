@@ -1,4 +1,5 @@
 """Load and chunk documents for the RAG knowledge base."""
+
 from pathlib import Path
 from typing import List
 
@@ -33,7 +34,9 @@ def load_file(path: str | Path) -> List[Document]:
     path = Path(path)
     ext = path.suffix.lower()
     if ext not in LOADER_MAP:
-        raise ValueError(f"Unsupported file type {ext!r}; expected one of {SUPPORTED_EXTENSIONS}")
+        raise ValueError(
+            f"Unsupported file type {ext!r}; expected one of {SUPPORTED_EXTENSIONS}"
+        )
     return LOADER_MAP[ext](str(path), **LOADER_KWARGS.get(ext, {})).load()
 
 

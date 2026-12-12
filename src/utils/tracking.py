@@ -5,6 +5,7 @@ Experiments must run the same with or without W&B: when logging is disabled
 ``WANDB_DISABLED`` / ``WANDB_MODE=disabled``), when ``wandb`` isn't installed, or
 when no API key is configured, every method is a no-op.
 """
+
 from __future__ import annotations
 
 import logging
@@ -51,8 +52,13 @@ class ExperimentTracker:
             return
         # Offline mode needs no key; online mode without one would prompt for
         # login, which hangs a non-interactive run.
-        if not os.environ.get("WANDB_API_KEY") and os.environ.get("WANDB_MODE", "").lower() != "offline":
-            print("[tracking] WANDB_API_KEY not set — W&B logging skipped (use --no-wandb to silence).")
+        if (
+            not os.environ.get("WANDB_API_KEY")
+            and os.environ.get("WANDB_MODE", "").lower() != "offline"
+        ):
+            print(
+                "[tracking] WANDB_API_KEY not set — W&B logging skipped (use --no-wandb to silence)."
+            )
             return
         try:
             import wandb
@@ -85,7 +91,9 @@ class ExperimentTracker:
         import wandb
 
         columns = list(rows[0].keys())
-        table = wandb.Table(columns=columns, data=[[r.get(c) for c in columns] for r in rows])
+        table = wandb.Table(
+            columns=columns, data=[[r.get(c) for c in columns] for r in rows]
+        )
         self._run.log({name: table})
 
     def finish(self) -> None:

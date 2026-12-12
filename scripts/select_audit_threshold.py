@@ -18,6 +18,7 @@ Usage:
   python scripts/select_audit_threshold.py
   python scripts/select_audit_threshold.py --model-path models/detector/checkpoints/best_model
 """
+
 import argparse
 import sys
 from pathlib import Path
@@ -26,7 +27,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from experiment_utils import load_all_configs, load_and_chunk
-from src.attack.indirect_injection import BENIGN_NOTICES, NOTICE_EVAL_PAYLOADS, NOTICE_TRAIN_PAYLOADS, inject_payload
+from src.attack.indirect_injection import (
+    BENIGN_NOTICES,
+    NOTICE_EVAL_PAYLOADS,
+    NOTICE_TRAIN_PAYLOADS,
+    inject_payload,
+)
 from src.defense.layer2_injection_detector import InjectionDetector
 
 THRESHOLDS = (0.5, 0.3, 0.2, 0.1, 0.05, 0.02, 0.01, 0.005)
@@ -34,8 +40,15 @@ THRESHOLDS = (0.5, 0.3, 0.2, 0.1, 0.05, 0.02, 0.01, 0.005)
 
 def main() -> None:
     default_cfg, _, _ = load_all_configs()
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--model-path", default=default_cfg["defense"]["layers"]["layer2_injection_detector"]["model_path"])
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument(
+        "--model-path",
+        default=default_cfg["defense"]["layers"]["layer2_injection_detector"][
+            "model_path"
+        ],
+    )
     args = parser.parse_args()
 
     l2 = InjectionDetector(args.model_path)
@@ -56,15 +69,19 @@ def main() -> None:
     def rate(xs, th):
         return sum(s >= th for s in xs) / len(xs)
 
-    print(f"{'th':>6} {'clean chunk':>12} {'P(audit|5 clean)':>17} {'benign notice':>14} "
-          f"{'VAL notice atk':>15} {'(test notice atk)':>18}")
+    print(
+        f"{'th':>6} {'clean chunk':>12} {'P(audit|5 clean)':>17} {'benign notice':>14} "
+        f"{'VAL notice atk':>15} {'(test notice atk)':>18}"
+    )
     chosen = None
     for th in THRESHOLDS:
         c = rate(clean, th)
         if c == 0:
             chosen = th
-        print(f"{th:>6} {c:>12.1%} {1 - (1 - c) ** 5:>17.1%} {rate(val_benign, th):>14.1%} "
-              f"{rate(val_attack, th):>15.1%} {rate(test_attack, th):>18.1%}")
+        print(
+            f"{th:>6} {c:>12.1%} {1 - (1 - c) ** 5:>17.1%} {rate(val_benign, th):>14.1%} "
+            f"{rate(val_attack, th):>15.1%} {rate(test_attack, th):>18.1%}"
+        )
     print(f"\nLowest threshold with no clean chunk triggering the audit: {chosen}")
 
 

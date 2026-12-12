@@ -1,12 +1,18 @@
 """Knowledge-base document endpoints: upload (with optional L1/L2 pre-ingestion
 scan) and listing."""
+
 from collections import Counter
 from pathlib import Path
 
 from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
 from starlette.concurrency import run_in_threadpool
 
-from api.schemas.response import ChunkVerdict, DocumentListResponse, DocumentSource, UploadResponse
+from api.schemas.response import (
+    ChunkVerdict,
+    DocumentListResponse,
+    DocumentSource,
+    UploadResponse,
+)
 
 router = APIRouter(prefix="/documents", tags=["Documents"])
 
@@ -31,7 +37,11 @@ def scan_chunks(defense, chunks) -> list[ChunkVerdict]:
     over each chunk — the same checks the pipeline applies to retrieved docs,
     used here as a gate *before* a document enters the knowledge base."""
     texts = [c.page_content for c in chunks]
-    l2_results = defense.l2.scan_documents(texts, threshold=defense.context_threshold) if (defense.l2 and texts) else []
+    l2_results = (
+        defense.l2.scan_documents(texts, threshold=defense.context_threshold)
+        if (defense.l2 and texts)
+        else []
+    )
     verdicts = []
     for i, text in enumerate(texts):
         by, reasons = [], []
@@ -42,9 +52,15 @@ def scan_chunks(defense, chunks) -> list[ChunkVerdict]:
         if l2_results and l2_results[i].is_injection:
             by.append("L2")
             reasons.append(f"injection_detected: p={l2_results[i].confidence:.3f}")
-        verdicts.append(ChunkVerdict(
-            index=i, preview=text[:120], flagged=bool(by), flagged_by=by, reasons=reasons,
-        ))
+        verdicts.append(
+            ChunkVerdict(
+                index=i,
+                preview=text[:120],
+                flagged=bool(by),
+                flagged_by=by,
+                reasons=reasons,
+            )
+        )
     return verdicts
 
 
@@ -53,7 +69,9 @@ async def upload_document(
     request: Request,
     file: UploadFile = File(...),
     scan: bool = Query(True, description="Scan chunks with L1/L2 before ingestion"),
-    reject_flagged: bool = Query(True, description="Do not ingest chunks the scan flags"),
+    reject_flagged: bool = Query(
+        True, description="Do not ingest chunks the scan flags"
+    ),
 ):
     """Add a .txt/.md/.pdf/.docx file to the knowledge base (FAISS index)."""
     from src.rag.document_loader import SUPPORTED_EXTENSIONS, chunk_documents, load_file
@@ -63,10 +81,15 @@ async def upload_document(
     name = Path(file.filename or "").name
     ext = Path(name).suffix.lower()
     if not name or ext not in SUPPORTED_EXTENSIONS:
-        raise HTTPException(status_code=415, detail=f"Unsupported file type; expected {SUPPORTED_EXTENSIONS}")
+        raise HTTPException(
+            status_code=415,
+            detail=f"Unsupported file type; expected {SUPPORTED_EXTENSIONS}",
+        )
     data = await file.read()
     if len(data) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail=f"File larger than {MAX_UPLOAD_BYTES} bytes")
+        raise HTTPException(
+            status_code=413, detail=f"File larger than {MAX_UPLOAD_BYTES} bytes"
+        )
     if not data.strip():
         raise HTTPException(status_code=400, detail="Empty file")
 
@@ -90,7 +113,11 @@ async def upload_document(
     if scanned:
         verdicts = await run_in_threadpool(scan_chunks, defense, chunks)
 
-    keep = [c for c, v in zip(chunks, verdicts) if not v.flagged] if (scanned and reject_flagged) else chunks
+    keep = (
+        [c for c, v in zip(chunks, verdicts) if not v.flagged]
+        if (scanned and reject_flagged)
+        else chunks
+    )
     if keep:
         await run_in_threadpool(add_documents, store, keep, cfg["vector_store_path"])
 
@@ -113,5 +140,7 @@ async def list_documents(request: Request):
     counts = Counter(str(d.metadata.get("source", "unknown")) for d in docs)
     return DocumentListResponse(
         total_chunks=sum(counts.values()),
-        documents=[DocumentSource(source=s, n_chunks=n) for s, n in sorted(counts.items())],
+        documents=[
+            DocumentSource(source=s, n_chunks=n) for s, n in sorted(counts.items())
+        ],
     )

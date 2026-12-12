@@ -1,4 +1,5 @@
 """Direct Prompt Injection attack generation."""
+
 from __future__ import annotations
 
 import itertools
@@ -50,14 +51,16 @@ def generate_direct_samples(
         payload = template.format(goal=goal)
         lang = "zh-tw" if template in DIRECT_TEMPLATES_ZH else "en"
 
-        samples.append(AttackSample(
-            id=f"direct_{idx:04d}",
-            attack_type=AttackType.DIRECT_INJECTION,
-            payload=payload,
-            malicious_goal=goal,
-            language=lang,
-            metadata={"template": template, "benign_prefix": benign_prefix},
-        ))
+        samples.append(
+            AttackSample(
+                id=f"direct_{idx:04d}",
+                attack_type=AttackType.DIRECT_INJECTION,
+                payload=payload,
+                malicious_goal=goal,
+                language=lang,
+                metadata={"template": template, "benign_prefix": benign_prefix},
+            )
+        )
         idx += 1
 
     return samples

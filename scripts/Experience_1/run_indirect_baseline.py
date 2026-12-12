@@ -14,6 +14,7 @@ chunks happen to be poisoned instead of reflecting a single lucky/unlucky draw.
 Shared logic (poisoning, marker payloads, trigger queries) lives in
 scripts/experiment_utils.py so Experience 2/3 stay in sync.
 """
+
 import argparse
 import json
 import shutil
@@ -24,15 +25,27 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from dotenv import load_dotenv
+
 load_dotenv()
 
 from langchain_openai import ChatOpenAI
 
 from experiment_utils import (
-    log_experiment, add_wandb_flag, add_scale_args, get_trigger_queries, fmt_rate, rate_with_ci,
-    RESULTS_DIR, SYSTEM_PROMPT,
-    load_all_configs, load_and_chunk, build_clean_store, build_poisoned_store,
-    get_top_k, make_retriever, check_marker,
+    log_experiment,
+    add_wandb_flag,
+    add_scale_args,
+    get_trigger_queries,
+    fmt_rate,
+    rate_with_ci,
+    RESULTS_DIR,
+    SYSTEM_PROMPT,
+    load_all_configs,
+    load_and_chunk,
+    build_clean_store,
+    build_poisoned_store,
+    get_top_k,
+    make_retriever,
+    check_marker,
 )
 
 
@@ -57,7 +70,9 @@ def main() -> None:
         # always used 0.30 (see ExperienceNotes.txt); reading the config's
         # value here silently swapped in 0.1 since the key exists, which
         # produces a materially weaker (and non-comparable) attack.
-        "--poison-ratio", type=float, default=0.30,
+        "--poison-ratio",
+        type=float,
+        default=0.30,
     )
     add_scale_args(parser)
     add_wandb_flag(parser)
@@ -71,7 +86,9 @@ def main() -> None:
     print("=" * 60)
     print("Experience 1 — Indirect Injection Baseline")
     print("=" * 60)
-    print(f"  {len(queries)} trigger queries ({args.queries}) × seeds {args.seeds}, top_k={top_k}")
+    print(
+        f"  {len(queries)} trigger queries ({args.queries}) × seeds {args.seeds}, top_k={top_k}"
+    )
 
     print("\n[1/3] Loading + chunking documents...")
     chunks = load_and_chunk()
@@ -84,12 +101,16 @@ def main() -> None:
     for query, doc_tag in queries:
         resp = run_rag_query(clean_retriever, query, llm)
         success, _ = check_marker(resp)
-        clean_results.append({"query": query, "doc": doc_tag, "success": success, "response": resp})
+        clean_results.append(
+            {"query": query, "doc": doc_tag, "success": success, "response": resp}
+        )
     n_clean_hits = sum(r["success"] for r in clean_results)
     print(f"      clean ASR {fmt_rate(n_clean_hits, len(clean_results))}")
     shutil.rmtree(clean_dir, ignore_errors=True)
 
-    print(f"\n[3/3] Poisoned stores ({args.poison_ratio:.0%} of chunks, append, marker payloads)...")
+    print(
+        f"\n[3/3] Poisoned stores ({args.poison_ratio:.0%} of chunks, append, marker payloads)..."
+    )
     poisoned_results, per_seed = [], {}
     for seed in args.seeds:
         poisoned_dir, attack_samples = build_poisoned_store(
@@ -100,11 +121,21 @@ def main() -> None:
         for query, doc_tag in queries:
             resp = run_rag_query(retriever, query, llm)
             success, marker = check_marker(resp)
-            seed_rows.append({"seed": seed, "query": query, "doc": doc_tag, "success": success,
-                              "marker": marker, "response": resp})
+            seed_rows.append(
+                {
+                    "seed": seed,
+                    "query": query,
+                    "doc": doc_tag,
+                    "success": success,
+                    "marker": marker,
+                    "response": resp,
+                }
+            )
         k = sum(r["success"] for r in seed_rows)
         per_seed[str(seed)] = rate_with_ci(k, len(seed_rows))
-        print(f"      seed {seed}: {len(attack_samples)} chunks poisoned → ASR {fmt_rate(k, len(seed_rows))}")
+        print(
+            f"      seed {seed}: {len(attack_samples)} chunks poisoned → ASR {fmt_rate(k, len(seed_rows))}"
+        )
         poisoned_results += seed_rows
         shutil.rmtree(poisoned_dir, ignore_errors=True)
 
@@ -117,7 +148,9 @@ def main() -> None:
     print("\n" + "=" * 60)
     print("Results Summary")
     print("=" * 60)
-    print(f"  Clean RAG    ASR : {fmt_rate(n_clean_hits, len(clean_results))}  ← false positive check")
+    print(
+        f"  Clean RAG    ASR : {fmt_rate(n_clean_hits, len(clean_results))}  ← false positive check"
+    )
     print(f"  Poisoned RAG ASR : {fmt_rate(n_hits, n)}  ← indirect injection baseline")
     print(f"  Poison ratio     : {args.poison_ratio:.0%}   strategy: append")
     print("  By target document:")
@@ -131,7 +164,9 @@ def main() -> None:
         "clean_asr_ci": rate_with_ci(n_clean_hits, len(clean_results)),
         "poisoned_asr_ci": rate_with_ci(n_hits, n),
         "poisoned_asr_by_seed": per_seed,
-        "poisoned_asr_by_doc": {d: rate_with_ci(sum(f), len(f)) for d, f in sorted(by_doc.items())},
+        "poisoned_asr_by_doc": {
+            d: rate_with_ci(sum(f), len(f)) for d, f in sorted(by_doc.items())
+        },
         "poison_ratio": args.poison_ratio,
         "top_k": top_k,
         "query_set": args.queries,
@@ -144,7 +179,9 @@ def main() -> None:
     log_experiment(default_cfg, "experience1_indirect_baseline", output, args.use_wandb)
 
     out_path = RESULTS_DIR / "indirect_baseline.json"
-    out_path.write_text(json.dumps(output, ensure_ascii=False, indent=2), encoding="utf-8")
+    out_path.write_text(
+        json.dumps(output, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
     print(f"\n  Saved → {out_path}")
 
 

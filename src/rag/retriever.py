@@ -1,4 +1,5 @@
 """Document retrieval from FAISS vector store."""
+
 from typing import List, Tuple
 
 from langchain_core.documents import Document

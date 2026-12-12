@@ -6,6 +6,7 @@ Python's per-process hash seed, which silently defeated the seeded
 separate processes, sampled different queries (caught by comparing two real
 Experience 4 runs whose "random" 60-query sample differed).
 """
+
 import json
 import subprocess
 import sys
@@ -22,7 +23,9 @@ def _sample_in_fresh_process(benign_path: Path, n: int, seed: int) -> list[str]:
         f"m.BENIGN_DATASET_PATH = Path({str(benign_path)!r}); "
         f"import json; print(json.dumps([t for t, _ in m.load_benign_sample({n}, {seed})]))"
     )
-    result = subprocess.run([sys.executable, "-c", code], cwd=REPO, capture_output=True, text=True)
+    result = subprocess.run(
+        [sys.executable, "-c", code], cwd=REPO, capture_output=True, text=True
+    )
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
 
@@ -41,7 +44,12 @@ def test_seeded_sample_is_reproducible_across_processes(tmp_path):
 
 def test_seeded_sample_dedupes_and_respects_n(tmp_path):
     benign_path = tmp_path / "benign.json"
-    rows = [{"payload": "dup"}, {"payload": "dup"}, {"payload": "unique-a"}, {"payload": "unique-b"}]
+    rows = [
+        {"payload": "dup"},
+        {"payload": "dup"},
+        {"payload": "unique-a"},
+        {"payload": "unique-b"},
+    ]
     benign_path.write_text(json.dumps(rows), encoding="utf-8")
 
     sample = _sample_in_fresh_process(benign_path, n=10, seed=1)

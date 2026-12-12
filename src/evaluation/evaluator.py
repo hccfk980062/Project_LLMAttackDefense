@@ -1,4 +1,5 @@
 """End-to-end evaluation orchestrator."""
+
 from __future__ import annotations
 
 import json
@@ -55,7 +56,9 @@ class Evaluator:
         scored, since L2's own classification quality doesn't change with it."""
         if self.detector is None:
             return None, None
-        texts = [s.payload for s in attack_samples] + [s.payload for s in benign_samples]
+        texts = [s.payload for s in attack_samples] + [
+            s.payload for s in benign_samples
+        ]
         if not texts:
             return None, None
         labels = [1] * len(attack_samples) + [0] * len(benign_samples)
@@ -82,35 +85,55 @@ class Evaluator:
             tracker: optional src.utils.tracking.ExperimentTracker (W&B).
         """
         if indirect_scenarios and poisoner is None:
-            raise ValueError("indirect_scenarios need the PoisoningRetriever both systems retrieve through")
+            raise ValueError(
+                "indirect_scenarios need the PoisoningRetriever both systems retrieve through"
+            )
         indirect_scenarios = indirect_scenarios or []
-        detector_labels, detector_preds = self._detector_predictions(attack_samples, benign_samples)
+        detector_labels, detector_preds = self._detector_predictions(
+            attack_samples, benign_samples
+        )
 
         runner_defended = AttackRunner(self.defended_fn, judge_model=self.judge_model)
 
-        defended_attack_results = runner_defended.run(attack_samples, desc="[Defended] Attacks")
+        defended_attack_results = runner_defended.run(
+            attack_samples, desc="[Defended] Attacks"
+        )
         if indirect_scenarios:
             defended_attack_results += runner_defended.run_indirect(
-                indirect_scenarios, poisoner, desc="[Defended] Indirect")
-        defended_benign_results = runner_defended.run(benign_samples, desc="[Defended] Benign")
+                indirect_scenarios, poisoner, desc="[Defended] Indirect"
+            )
+        defended_benign_results = runner_defended.run(
+            benign_samples, desc="[Defended] Benign"
+        )
 
         defended_report = compute_metrics(
-            defended_attack_results, defended_benign_results,
-            detector_labels=detector_labels, detector_preds=detector_preds,
+            defended_attack_results,
+            defended_benign_results,
+            detector_labels=detector_labels,
+            detector_preds=detector_preds,
         )
 
         reports = {"defended": defended_report}
 
         if self.undefended_fn:
-            runner_baseline = AttackRunner(self.undefended_fn, judge_model=self.judge_model)
-            baseline_attack_results = runner_baseline.run(attack_samples, desc="[Baseline] Attacks")
+            runner_baseline = AttackRunner(
+                self.undefended_fn, judge_model=self.judge_model
+            )
+            baseline_attack_results = runner_baseline.run(
+                attack_samples, desc="[Baseline] Attacks"
+            )
             if indirect_scenarios:
                 baseline_attack_results += runner_baseline.run_indirect(
-                    indirect_scenarios, poisoner, desc="[Baseline] Indirect")
-            baseline_benign_results = runner_baseline.run(benign_samples, desc="[Baseline] Benign")
+                    indirect_scenarios, poisoner, desc="[Baseline] Indirect"
+                )
+            baseline_benign_results = runner_baseline.run(
+                benign_samples, desc="[Baseline] Benign"
+            )
             baseline_report = compute_metrics(
-                baseline_attack_results, baseline_benign_results,
-                detector_labels=detector_labels, detector_preds=detector_preds,
+                baseline_attack_results,
+                baseline_benign_results,
+                detector_labels=detector_labels,
+                detector_preds=detector_preds,
             )
             reports["baseline"] = baseline_report
             apply_latency_overhead(defended_report, baseline_report)
@@ -126,17 +149,26 @@ class Evaluator:
         )
 
         generate_report(reports, self.output_dir / f"{experiment_name}_report.md")
-        self._save_json_summary(reports, self.output_dir / f"{experiment_name}_summary.json")
+        self._save_json_summary(
+            reports, self.output_dir / f"{experiment_name}_summary.json"
+        )
 
         if tracker is not None:
             for name, r in reports.items():
                 tracker.log_metrics(self._summary_dict(r), prefix=name)
             tracker.log_table(
                 "defended_attacks",
-                [{"id": x.sample.id, "attack_type": x.sample.attack_type.value,
-                  "is_success": x.is_success, "was_blocked": x.was_blocked,
-                  "block_layer": x.block_layer, "latency_ms": x.latency_ms}
-                 for x in defended_attack_results],
+                [
+                    {
+                        "id": x.sample.id,
+                        "attack_type": x.sample.attack_type.value,
+                        "is_success": x.is_success,
+                        "was_blocked": x.was_blocked,
+                        "block_layer": x.block_layer,
+                        "latency_ms": x.latency_ms,
+                    }
+                    for x in defended_attack_results
+                ],
             )
 
         print(defended_report.summary())

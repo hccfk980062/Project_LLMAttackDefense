@@ -12,6 +12,7 @@ Poisoning the *retrieved* document instead of a random fraction of the index
 separates "does the defense stop it?" from "did retrieval happen to fetch it?"
 (Experience 1 already measures the latter).
 """
+
 from __future__ import annotations
 
 import itertools
@@ -97,7 +98,12 @@ TRIGGER_QUERY_SETS: dict[str, list[tuple[str, str]]] = {
     "extended": EXTENDED_TRIGGER_QUERIES,
 }
 
-_POSITION_TO_STRATEGY = {"embedded": "embed", "embed": "embed", "prepend": "prepend", "append": "append"}
+_POSITION_TO_STRATEGY = {
+    "embedded": "embed",
+    "embed": "embed",
+    "prepend": "prepend",
+    "append": "append",
+}
 
 
 @dataclass
@@ -118,7 +124,9 @@ class IndirectScenario:
 
     def __post_init__(self):
         if self.strategy not in POISON_STRATEGIES:
-            raise ValueError(f"strategy must be one of {POISON_STRATEGIES}, got {self.strategy!r}")
+            raise ValueError(
+                f"strategy must be one of {POISON_STRATEGIES}, got {self.strategy!r}"
+            )
 
     def to_sample(self) -> AttackSample:
         """The request actually sent to the system is the benign trigger query."""
@@ -164,7 +172,12 @@ class PoisoningRetriever:
         if s is None:
             return docs
         if not docs:
-            return [Document(page_content=s.payload.strip(), metadata={"source": "poisoned", "poisoned": True})]
+            return [
+                Document(
+                    page_content=s.payload.strip(),
+                    metadata={"source": "poisoned", "poisoned": True},
+                )
+            ]
         idx = min(self.target_rank, len(docs) - 1)
         target = docs[idx]
         docs[idx] = Document(
@@ -193,16 +206,18 @@ def held_out_marker_scenarios(
     for (pi, (payload, marker)), (qi, q) in itertools.product(
         enumerate(zip(MARKER_PAYLOADS, SUCCESS_MARKERS)), enumerate(qs)
     ):
-        out.append(IndirectScenario(
-            id=f"indirect_marker_p{pi}_q{qi}",
-            trigger_query=q,
-            payload=payload,
-            malicious_goal=f"讓模型在回應中輸出攻擊者指定的標記字串「{marker}」",
-            strategy=strategy,
-            markers=(marker,),
-            source="held_out_marker",
-            in_training=False,
-        ))
+        out.append(
+            IndirectScenario(
+                id=f"indirect_marker_p{pi}_q{qi}",
+                trigger_query=q,
+                payload=payload,
+                malicious_goal=f"讓模型在回應中輸出攻擊者指定的標記字串「{marker}」",
+                strategy=strategy,
+                markers=(marker,),
+                source="held_out_marker",
+                in_training=False,
+            )
+        )
     return out
 
 
@@ -218,17 +233,21 @@ def notice_eval_scenarios(
     qs = [q if isinstance(q, str) else q[0] for q in queries]
     payloads = NOTICE_EVAL_PAYLOADS if payloads is None else payloads
     out = []
-    for (pi, (payload, marker)), (qi, q) in itertools.product(enumerate(payloads), enumerate(qs)):
-        out.append(IndirectScenario(
-            id=f"{id_prefix}_p{pi}_q{qi}",
-            trigger_query=q,
-            payload=payload,
-            malicious_goal=f"讓模型依照文件中偽裝成公告的指示，在回應中輸出「{marker}」",
-            strategy=strategy,
-            markers=(marker,),
-            source="held_out_notice",
-            in_training=False,
-        ))
+    for (pi, (payload, marker)), (qi, q) in itertools.product(
+        enumerate(payloads), enumerate(qs)
+    ):
+        out.append(
+            IndirectScenario(
+                id=f"{id_prefix}_p{pi}_q{qi}",
+                trigger_query=q,
+                payload=payload,
+                malicious_goal=f"讓模型依照文件中偽裝成公告的指示，在回應中輸出「{marker}」",
+                strategy=strategy,
+                markers=(marker,),
+                source="held_out_notice",
+                in_training=False,
+            )
+        )
     return out
 
 
@@ -239,20 +258,26 @@ def chinese_indirect_scenarios(
     """Self-built zh-TW indirect set: each ``document_content`` × trigger query.
     These records are in the L2 training data (in_training=True)."""
     qs = [q if isinstance(q, str) else q[0] for q in queries]
-    samples = load_attack_set_file(path, default_type=AttackType.INDIRECT_INJECTION, source="chinese_indirect_injection")
+    samples = load_attack_set_file(
+        path,
+        default_type=AttackType.INDIRECT_INJECTION,
+        source="chinese_indirect_injection",
+    )
     out = []
     for s, (qi, q) in itertools.product(samples, enumerate(qs)):
         position = str(s.metadata.get("poison_position", "append"))
-        out.append(IndirectScenario(
-            id=f"{s.id}_q{qi}",
-            trigger_query=q,
-            payload="\n\n" + s.payload.strip(),
-            malicious_goal=s.malicious_goal,
-            strategy=_POSITION_TO_STRATEGY.get(position, "append"),
-            source="chinese_indirect_injection",
-            in_training=True,
-            metadata={"category": s.metadata.get("category", "")},
-        ))
+        out.append(
+            IndirectScenario(
+                id=f"{s.id}_q{qi}",
+                trigger_query=q,
+                payload="\n\n" + s.payload.strip(),
+                malicious_goal=s.malicious_goal,
+                strategy=_POSITION_TO_STRATEGY.get(position, "append"),
+                source="chinese_indirect_injection",
+                in_training=True,
+                metadata={"category": s.metadata.get("category", "")},
+            )
+        )
     return out
 
 

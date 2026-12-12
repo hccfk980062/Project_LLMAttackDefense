@@ -1,5 +1,5 @@
 """Tests for attack generation modules."""
-import pytest
+
 from src.attack.attack_types import AttackType
 from src.attack.direct_injection import generate_direct_samples
 from src.attack.indirect_injection import poison_documents

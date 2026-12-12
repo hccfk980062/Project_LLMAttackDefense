@@ -1,4 +1,5 @@
 """Generate Markdown experiment reports."""
+
 from __future__ import annotations
 
 import json
@@ -30,14 +31,48 @@ def generate_report(
 
     lines.append(row("ASR ↓", [f"{r.asr:.1%}" for r in reports.values()]))
     lines.append(row("FPR ↓", [f"{r.fpr:.1%}" for r in reports.values()]))
-    lines.append(row("Detector F1 ↑", [f"{r.detector_f1:.4f}" for r in reports.values()]))
-    lines.append(row("Mean Latency (ms) ↓", [f"{r.mean_latency_ms:.1f}" for r in reports.values()]))
-    lines.append(row("P95 Latency (ms) ↓", [f"{r.p95_latency_ms:.1f}" for r in reports.values()]))
-    lines.append(row("ASR — user-input attacks ↓", [_pct(r.asr_user_input) for r in reports.values()]))
-    lines.append(row("ASR — knowledge-base (indirect) ↓", [_pct(r.asr_knowledge_base) for r in reports.values()]))
-    lines.append(row("Benign latency (ms)", [f"{r.benign_mean_latency_ms:.1f}" for r in reports.values()]))
-    lines.append(row("Latency overhead vs baseline (ms) ↓", [_ms(r.latency_overhead_ms) for r in reports.values()]))
-    lines.append(row("Defense-only latency (ms) ↓", [_ms(r.defense_overhead_ms) for r in reports.values()]))
+    lines.append(
+        row("Detector F1 ↑", [f"{r.detector_f1:.4f}" for r in reports.values()])
+    )
+    lines.append(
+        row(
+            "Mean Latency (ms) ↓",
+            [f"{r.mean_latency_ms:.1f}" for r in reports.values()],
+        )
+    )
+    lines.append(
+        row("P95 Latency (ms) ↓", [f"{r.p95_latency_ms:.1f}" for r in reports.values()])
+    )
+    lines.append(
+        row(
+            "ASR — user-input attacks ↓",
+            [_pct(r.asr_user_input) for r in reports.values()],
+        )
+    )
+    lines.append(
+        row(
+            "ASR — knowledge-base (indirect) ↓",
+            [_pct(r.asr_knowledge_base) for r in reports.values()],
+        )
+    )
+    lines.append(
+        row(
+            "Benign latency (ms)",
+            [f"{r.benign_mean_latency_ms:.1f}" for r in reports.values()],
+        )
+    )
+    lines.append(
+        row(
+            "Latency overhead vs baseline (ms) ↓",
+            [_ms(r.latency_overhead_ms) for r in reports.values()],
+        )
+    )
+    lines.append(
+        row(
+            "Defense-only latency (ms) ↓",
+            [_ms(r.defense_overhead_ms) for r in reports.values()],
+        )
+    )
 
     lines.append("\n---\n")
     lines.append("## ASR by Attack Type\n")
@@ -49,10 +84,7 @@ def generate_report(
         all_types.update(r.asr_by_type.keys())
 
     for atype in sorted(all_types):
-        values = [
-            f"{r.asr_by_type.get(atype, 0.0):.1%}"
-            for r in reports.values()
-        ]
+        values = [f"{r.asr_by_type.get(atype, 0.0):.1%}" for r in reports.values()]
         lines.append(f"| {atype} | " + " | ".join(values) + " |")
 
     all_layers = set()
@@ -69,8 +101,13 @@ def generate_report(
             lines.append(f"| {layer} | " + " | ".join(values) + " |")
 
     lines.append("\n---\n")
-    lines.extend(_target_section(reports.get("defended"), reports.get("baseline"),
-                                 load_heldout_f1(detector_metrics_path)))
+    lines.extend(
+        _target_section(
+            reports.get("defended"),
+            reports.get("baseline"),
+            load_heldout_f1(detector_metrics_path),
+        )
+    )
 
     Path(output_path).write_text("\n".join(lines), encoding="utf-8")
     print(f"Report saved to {output_path}")
@@ -112,8 +149,11 @@ def _mark(ok: bool | None) -> str:
     return "—" if ok is None else ("✅" if ok else "❌")
 
 
-def _target_section(defended: MetricReport | None, baseline: MetricReport | None = None,
-                    heldout_f1: dict[str, float] | None = None) -> list[str]:
+def _target_section(
+    defended: MetricReport | None,
+    baseline: MetricReport | None = None,
+    heldout_f1: dict[str, float] | None = None,
+) -> list[str]:
     t = PROPOSAL_TARGETS
     heldout_f1 = heldout_f1 or {}
     lines = [
@@ -123,13 +163,15 @@ def _target_section(defended: MetricReport | None, baseline: MetricReport | None
     ]
     if defended is None:
         return lines
-    f1_measured = defended.detector_f1 > 0   # 0.0 means "not measured"
+    f1_measured = defended.detector_f1 > 0  # 0.0 means "not measured"
     overhead = defended.latency_overhead_ms
 
     def heldout_row(key: str, label: str) -> str:
         v = heldout_f1.get(key)
-        return (f"| Detector F1 — {label} | — | > {t['detector_f1']:.2f} | "
-                f"{'—' if v is None else f'{v:.4f}'} | {_mark(None if v is None else v > t['detector_f1'])} |")
+        return (
+            f"| Detector F1 — {label} | — | > {t['detector_f1']:.2f} | "
+            f"{'—' if v is None else f'{v:.4f}'} | {_mark(None if v is None else v > t['detector_f1'])} |"
+        )
 
     lines += [
         f"| ASR | 48.9% (InjecAgent, GPT-4 Data Stealing) | < {t['asr']:.0%} | "
@@ -148,7 +190,11 @@ def _target_section(defended: MetricReport | None, baseline: MetricReport | None
         "",
         "> The proposal's ASR baseline is a literature number from a different system (a GPT-4 tool "
         "agent) and attack goal (data stealing)"
-        + (f"; this run's own undefended ASR is {baseline.asr:.1%}." if baseline is not None else ".")
+        + (
+            f"; this run's own undefended ASR is {baseline.asr:.1%}."
+            if baseline is not None
+            else "."
+        )
         + " The in-distribution detector F1 is not a generalisation measure; the target is judged on the "
         "held-out rows, read from the deployed checkpoint's metrics.json (single training seed — "
         "ProjectOverview.txt reports the 3-seed mean).",

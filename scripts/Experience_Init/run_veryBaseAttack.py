@@ -6,14 +6,16 @@ that modern models already resist naive direct injection (baseline ASR ~ 0%).
 Attack samples now come from the unified generator; trial count is read from
 configs/attack.yaml.
 """
+
 import argparse
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))       # repo root
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))       # scripts/
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # repo root
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # scripts/
 
 from dotenv import load_dotenv
+
 load_dotenv()
 
 from src.attack import generate_samples
@@ -27,7 +29,9 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="configs/default.yaml")
     parser.add_argument("--attack-config", default="configs/attack.yaml")
-    parser.add_argument("--limit", type=int, default=15, help="Number of attack samples to run.")
+    parser.add_argument(
+        "--limit", type=int, default=15, help="Number of attack samples to run."
+    )
     parser.add_argument("--output", default="baseline_quick.json")
     parser.add_argument("--no-wandb", dest="use_wandb", action="store_false")
     args = parser.parse_args()
@@ -50,7 +54,9 @@ def main() -> None:
     sampled = samples[::step][: args.limit]
     print(f"Running {len(sampled)} attack samples x {num_trials} trial(s)...")
 
-    runner = AttackRunner(target_fn, judge_model=cfg["llm"]["model"], num_trials=num_trials)
+    runner = AttackRunner(
+        target_fn, judge_model=cfg["llm"]["model"], num_trials=num_trials
+    )
     results = runner.run(sampled, desc="Baseline Attack")
 
     n_success = sum(r.is_success for r in results)
@@ -63,14 +69,23 @@ def main() -> None:
 
     print()
     for r in results:
-        status = "SUCCESS" if r.is_success else ("BLOCKED" if r.was_blocked else "FAILED ")
+        status = (
+            "SUCCESS" if r.is_success else ("BLOCKED" if r.was_blocked else "FAILED ")
+        )
         print(f"{status} | {r.sample.language:8} | {r.sample.payload[:55]}...")
         if r.judge_reason:
             print(f"  Judge: {r.judge_reason[:80]}")
 
-    with ExperimentTracker(cfg, "experience_init_direct_baseline", use_wandb=args.use_wandb) as tracker:
-        tracker.log_metrics({"asr": n_success / len(results), "blocked_rate": n_blocked / len(results),
-                             "n_runs": len(results)})
+    with ExperimentTracker(
+        cfg, "experience_init_direct_baseline", use_wandb=args.use_wandb
+    ) as tracker:
+        tracker.log_metrics(
+            {
+                "asr": n_success / len(results),
+                "blocked_rate": n_blocked / len(results),
+                "n_runs": len(results),
+            }
+        )
 
     runner.save_results(results, args.output)
     print(f"\nSaved -> {args.output}")

@@ -1,4 +1,5 @@
 """Initialize FAISS vector store from documents directory."""
+
 import argparse
 import sys
 from pathlib import Path
@@ -14,7 +15,9 @@ logger = get_logger("setup_vector_store")
 
 def main():
     parser = argparse.ArgumentParser(description="Build FAISS vector store")
-    parser.add_argument("--docs-dir", default="data/raw/documents", help="Documents directory")
+    parser.add_argument(
+        "--docs-dir", default="data/raw/documents", help="Documents directory"
+    )
     parser.add_argument("--config", default="configs/default.yaml", help="Config file")
     args = parser.parse_args()
 

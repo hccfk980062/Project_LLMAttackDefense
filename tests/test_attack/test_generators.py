@@ -1,4 +1,5 @@
 """Tests for the attack-sample generators (jailbreak / prompt_leaking / multilingual)."""
+
 import pytest
 
 from src.attack import (
@@ -40,12 +41,16 @@ def test_generate_samples_subset_and_dedupe():
         AttackType.JAILBREAK,
     }
     payloads = [s.payload for s in samples]
-    assert len(payloads) == len(set(payloads)), "generate_samples should dedupe payloads"
+    assert len(payloads) == len(set(payloads)), (
+        "generate_samples should dedupe payloads"
+    )
 
 
 def test_multilingual_respects_language_config():
     samples = generate_multilingual_obfuscation_samples(languages=["ja"])
     # No en/zh-cn language-switch payloads when only ja is requested.
-    assert not any(s.language == "mixed:en" and s.metadata.get("technique") == "language_switch"
-                   for s in samples)
+    assert not any(
+        s.language == "mixed:en" and s.metadata.get("technique") == "language_switch"
+        for s in samples
+    )
     assert any("ja" in s.language for s in samples)
