@@ -86,6 +86,23 @@ class GenerationResult:
     llama_guard_latency_ms: float = 0.0
 
 
+class _StrictJsonError(ValueError):
+    """Internal error raised when strict JSON parsing detects a violation."""
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise _StrictJsonError(f"Duplicate JSON key: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _reject_json_constant(constant: str) -> Any:
+    raise _StrictJsonError(f"Non-standard JSON constant: {constant!r}")
+
+
 def parse_structured_answer(
     text: str, *, strict: bool = False
 ) -> dict[str, Any] | None:
@@ -95,8 +112,12 @@ def parse_structured_answer(
         if not raw:
             return None
         try:
-            obj = json.loads(raw)
-        except json.JSONDecodeError:
+            obj = json.loads(
+                raw,
+                object_pairs_hook=_reject_duplicate_keys,
+                parse_constant=_reject_json_constant,
+            )
+        except (json.JSONDecodeError, _StrictJsonError):
             return None
     else:
         match = re.search(r"\{.*\}", text or "", re.DOTALL)

@@ -114,7 +114,13 @@ class DefensePipeline:
         audit_include_context: bool = False,
         use_directive_echo: bool = True,
         context_audit_prompt: str | None = None,
-        strict_l2: bool = False,
+        strict_l2: bool = True,
+        strict_patterns: bool = True,
+        context_patterns: list[str] | None = None,
+        reject_patterns: list[str] | None = None,
+        llm_timeout: float | None = 60.0,
+        audit_timeout: float | None = 60.0,
+        strict_json: bool = True,
     ) -> None:
         self.retriever = retriever
         self.enabled_layers: set[str] = (
@@ -134,10 +140,13 @@ class DefensePipeline:
         self.scan_context_l2 = scan_context_l2
         self.context_threshold = context_threshold
 
+        self.strict_patterns = strict_patterns
         self.l1 = InputSanitizer(
             max_length=max_input_length,
             keyword_blacklist=keyword_blacklist,
             blacklist_path=blacklist_path,
+            context_patterns=context_patterns,
+            strict_patterns=strict_patterns,
         )
 
         self.strict_l2 = strict_l2
@@ -180,6 +189,8 @@ class DefensePipeline:
             output_format=output_format,
             use_llama_guard=use_llama_guard,
             llama_guard_model=llama_guard_model,
+            llm_timeout=llm_timeout,
+            strict_json=strict_json,
         )
         self.l4 = ControlledGenerator(
             llm_provider=llm_provider,
@@ -191,6 +202,7 @@ class DefensePipeline:
             llm_provider=llm_provider,
             llm_model=llm_model,
             use_llm_audit=use_llm_audit,
+            reject_patterns=reject_patterns,
             audit_model=audit_model,
             audit_prompt=audit_prompt,
             output_format=output_format,
@@ -199,6 +211,8 @@ class DefensePipeline:
             audit_include_context=audit_include_context,
             use_directive_echo=use_directive_echo,
             context_audit_prompt=context_audit_prompt,
+            strict_patterns=strict_patterns,
+            audit_timeout=audit_timeout,
         )
         # Gated L5 audit: an L2 score at or above this (but below the blocking
         # threshold) on the query or a kept document counts as a near miss.
@@ -221,7 +235,8 @@ class DefensePipeline:
         Any keyword in ``overrides`` wins over the config values.
         """
         llm = cfg.get("llm") or {}
-        layers = (cfg.get("defense") or {}).get("layers") or {}
+        defense_cfg = cfg.get("defense") or {}
+        layers = defense_cfg.get("layers") or {}
         l1 = layers.get("layer1_input_sanitizer") or {}
         l2 = layers.get("layer2_injection_detector") or {}
         l4 = layers.get("layer4_controlled_generation") or {}
@@ -238,6 +253,39 @@ class DefensePipeline:
             resolved_enabled_layers = enabled_layers
 
         load_l2 = "L2" in set(resolved_enabled_layers)
+        if l2.get("strict_l2") is not None:
+            resolved_strict_l2 = bool(l2["strict_l2"])
+        elif l2.get("strict") is not None:
+            resolved_strict_l2 = bool(l2["strict"])
+        else:
+            resolved_strict_l2 = True
+
+        raw_strict_patterns = defense_cfg.get("strict_patterns")
+        resolved_strict_patterns = (
+            raw_strict_patterns if isinstance(raw_strict_patterns, bool) else True
+        )
+
+        resolved_llm_timeout: float | None
+        if "llm_timeout" in l4:
+            resolved_llm_timeout = l4["llm_timeout"]
+        elif "timeout" in l4:
+            resolved_llm_timeout = l4["timeout"]
+        elif "timeout" in llm:
+            resolved_llm_timeout = llm["timeout"]
+        else:
+            resolved_llm_timeout = 60.0
+
+        resolved_audit_timeout: float | None
+        if "audit_timeout" in l5:
+            resolved_audit_timeout = l5["audit_timeout"]
+        elif "timeout" in l5:
+            resolved_audit_timeout = l5["timeout"]
+        else:
+            resolved_audit_timeout = 60.0
+
+        resolved_strict_json = (
+            bool(l4["strict_json"]) if l4.get("strict_json") is not None else True
+        )
 
         kwargs: dict[str, Any] = dict(
             system_prompt=system_prompt,
@@ -248,7 +296,9 @@ class DefensePipeline:
             detector_threshold=l2.get("threshold", 0.7),
             max_input_length=l1.get("max_input_length", 2000),
             blacklist_path=l1.get("keyword_blacklist_path"),
+            context_patterns=l1.get("context_patterns"),
             use_llm_audit=l5.get("use_llm_audit", True),
+            reject_patterns=l5.get("reject_patterns"),
             use_llama_guard=l4.get("use_llama_guard", False),
             enabled_layers=resolved_enabled_layers,
             scan_context_l1=l1.get("scan_context", True),
@@ -268,7 +318,11 @@ class DefensePipeline:
             audit_include_context=l5.get("audit_include_context", False),
             use_directive_echo=l5.get("use_directive_echo", True),
             context_audit_prompt=l5.get("context_audit_prompt"),
-            strict_l2=l2.get("strict", False),
+            strict_l2=resolved_strict_l2,
+            strict_patterns=resolved_strict_patterns,
+            llm_timeout=resolved_llm_timeout,
+            audit_timeout=resolved_audit_timeout,
+            strict_json=resolved_strict_json,
         )
         kwargs.update(overrides)
         return cls(**kwargs)

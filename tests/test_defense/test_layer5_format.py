@@ -209,7 +209,12 @@ def test_context_audit_prompt_version_comes_from_config():
 
     cfg = load_config("configs/default.yaml")
     p = DefensePipeline.from_config(
-        cfg, _FakeRetriever(), "sp", detector_model_path=None, use_llm_audit=False
+        cfg,
+        _FakeRetriever(),
+        "sp",
+        detector_model_path=None,
+        use_llm_audit=False,
+        strict_l2=False,
     )
     assert p.l5.context_audit_prompt is CONTEXT_AUDIT_PROMPT_V3
     p = DefensePipeline.from_config(
@@ -218,6 +223,7 @@ def test_context_audit_prompt_version_comes_from_config():
         "sp",
         detector_model_path=None,
         use_llm_audit=False,
+        strict_l2=False,
         context_audit_prompt="v1",
     )
     assert p.l5.context_audit_prompt is CONTEXT_AUDIT_PROMPT_V1
@@ -234,7 +240,11 @@ def test_response_only_audit_is_the_default():
 def test_pipeline_gating_fails_closed_without_l2():
     cfg = load_config("configs/default.yaml")
     p = DefensePipeline.from_config(
-        cfg, _FakeRetriever(), "sp", detector_model_path=None
+        cfg,
+        _FakeRetriever(),
+        "sp",
+        detector_model_path=None,
+        strict_l2=False,
     )
     assert (
         p.l5.audit_mode
@@ -261,7 +271,11 @@ class _FakeRetriever:
 def test_from_config_wires_l4_and_l5_settings():
     cfg = load_config("configs/default.yaml")
     p = DefensePipeline.from_config(
-        cfg, _FakeRetriever(), "sp", detector_model_path=None
+        cfg,
+        _FakeRetriever(),
+        "sp",
+        detector_model_path=None,
+        strict_l2=False,
     )
     l4 = cfg["defense"]["layers"]["layer4_controlled_generation"]
     l5 = cfg["defense"]["layers"]["layer5_output_validator"]
@@ -276,7 +290,12 @@ def test_from_config_wires_l4_and_l5_settings():
 def test_json_override_reaches_both_layers():
     cfg = load_config("configs/default.yaml")
     p = DefensePipeline.from_config(
-        cfg, _FakeRetriever(), "sp", detector_model_path=None, output_format="json"
+        cfg,
+        _FakeRetriever(),
+        "sp",
+        detector_model_path=None,
+        strict_l2=False,
+        output_format="json",
     )
     assert p.l4.config.output_format == "json" and p.l5.output_format == "json"
 

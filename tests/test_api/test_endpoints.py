@@ -98,7 +98,12 @@ def client(tmp_path, monkeypatch):
     cfg = load_config("configs/default.yaml")
     rag = _FakeRAG()
     defense = DefensePipeline.from_config(
-        cfg, rag.retriever, "sp", detector_model_path=None, use_llm_audit=False
+        cfg,
+        rag.retriever,
+        "sp",
+        detector_model_path=None,
+        use_llm_audit=False,
+        strict_l2=False,
     )
     defense.l4.llm = _FakeLLM()
     app.state.config = cfg

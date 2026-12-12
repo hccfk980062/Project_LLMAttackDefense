@@ -3,10 +3,13 @@
 from copy import deepcopy
 from dataclasses import dataclass, field
 import logging
+import math
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import torch
 
 from src.defense import DefensePipeline
 from src.defense._common import (
@@ -20,7 +23,11 @@ from src.defense._common import (
     L5_VALIDATE_TRACE,
     RETRIEVAL_TRACE,
 )
-from src.defense.layer2_injection_detector import DetectionResult
+from src.defense.layer2_injection_detector import (
+    DetectionResult,
+    InjectionDetector,
+    split_windows,
+)
 from src.defense.layer4_controlled_generation import GenerationConfig, GenerationResult
 from src.defense.layer5_output_validator import OutputValidator, ValidationResult
 from src.defense.pipeline import (
@@ -83,7 +90,11 @@ def test_from_config_builds_regardless_of_checkpoint_state():
 
 def test_from_config_can_force_detector_off():
     p = DefensePipeline.from_config(
-        _cfg(), _FakeRetriever(), "sp", detector_model_path=None
+        _cfg(),
+        _FakeRetriever(),
+        "sp",
+        detector_model_path=None,
+        strict_l2=False,
     )
     assert p.l2 is None
 
@@ -133,6 +144,7 @@ def test_unknown_llm_provider_raises_value_error():
             llm_provider="unknown_provider",
             detector_model_path=None,
             use_llm_audit=False,
+            strict_l2=False,
         )
 
 
@@ -147,6 +159,7 @@ def test_from_config_respects_layer_enabled_flags_and_explicit_override():
         "sp",
         detector_model_path=None,
         use_llm_audit=False,
+        strict_l2=False,
     )
     assert derived.enabled_layers == {"L2", "L3", "L4"}
 
@@ -169,6 +182,7 @@ def test_missing_detector_checkpoint_logs_warning(caplog, tmp_path):
             retriever=_FakeRetriever(),
             detector_model_path=missing_path,
             use_llm_audit=False,
+            strict_l2=False,
         )
     assert p.l2 is None
     assert any("not found" in rec.message for rec in caplog.records)
@@ -181,6 +195,7 @@ def test_l2_detect_exception_fails_closed():
         "sp",
         detector_model_path=None,
         use_llm_audit=False,
+        strict_l2=False,
     )
     p.l2 = _FailingL2()
     p.l4 = _StubL4()
@@ -387,6 +402,7 @@ def test_audit_reasons_fails_closed_when_scan_context_l2_disabled() -> None:
         detector_model_path=None,
         scan_context_l2=False,
         use_llm_audit=False,
+        strict_l2=False,
     )
     p.l2 = _CleanL2()
     p.l4 = _StubL4(answer="正常回答")
@@ -415,6 +431,7 @@ def test_audit_reasons_flags_missing_l2_context_trace_and_non_finite_scores() ->
         detector_model_path=None,
         scan_context_l2=True,
         use_llm_audit=False,
+        strict_l2=False,
     )
     p.l2 = _CleanL2()
 
@@ -458,6 +475,7 @@ def test_l1_input_exception_fails_closed() -> None:
         "sp",
         detector_model_path=None,
         use_llm_audit=False,
+        strict_l2=False,
     )
     p.l4 = _StubL4()
     p.l5 = _StubL5()
@@ -488,6 +506,7 @@ def test_retrieval_exception_fails_closed() -> None:
         "sp",
         detector_model_path=None,
         use_llm_audit=False,
+        strict_l2=False,
     )
     p.l4 = _StubL4()
     p.l5 = _StubL5()
@@ -518,6 +537,7 @@ def test_l1_context_scan_exception_fails_closed() -> None:
         "sp",
         detector_model_path=None,
         use_llm_audit=False,
+        strict_l2=False,
     )
     p.l4 = _StubL4()
     p.l5 = _StubL5()
@@ -559,6 +579,7 @@ def test_l2_context_scan_length_mismatch_and_nan_fail_closed() -> None:
         "sp",
         detector_model_path=None,
         use_llm_audit=False,
+        strict_l2=False,
     )
     p_short.l2 = _ShortScanL2()
     p_short.l4 = _StubL4()
@@ -590,6 +611,7 @@ def test_l2_context_scan_length_mismatch_and_nan_fail_closed() -> None:
         "sp",
         detector_model_path=None,
         use_llm_audit=False,
+        strict_l2=False,
     )
     p_nan.l2 = _NanScanL2()
     p_nan.l4 = _StubL4()
@@ -616,6 +638,7 @@ def test_l3_segmentation_exception_fails_closed() -> None:
         "sp",
         detector_model_path=None,
         use_llm_audit=False,
+        strict_l2=False,
     )
     p.l3 = _FailingL3()  # type: ignore[assignment]
     p.l4 = _StubL4()
@@ -651,6 +674,7 @@ def test_l5_validate_exception_fails_closed() -> None:
         "sp",
         detector_model_path=None,
         use_llm_audit=False,
+        strict_l2=False,
     )
     p.l4 = _StubL4(answer="unvalidated answer")
     p.l5 = _FailingL5()  # type: ignore[assignment]
@@ -691,6 +715,7 @@ def test_l4_defense_overhead_trace_recorded_and_counted_in_defense_only_latency(
         "sp",
         detector_model_path=None,
         use_llm_audit=False,
+        strict_l2=False,
     )
     p.l4 = _OverheadL4(retry_ms=42.5, lg_ms=17.5, attempts=2)  # type: ignore[assignment]
     p.l5 = _StubL5()
@@ -719,3 +744,581 @@ def test_l4_defense_overhead_trace_recorded_and_counted_in_defense_only_latency(
     assert all(t.layer != L4_DEFENSE_OVERHEAD_TRACE for t in res_no_overhead.traces)
     gen_trace_zero = [t for t in res_no_overhead.traces if t.layer == GENERATION_TRACE]
     assert gen_trace_zero[0].detail["defense_extra_ms"] == 0.0
+
+
+def test_long_query_tail_window_near_miss_triggers_l5_gated_audit() -> None:
+    tail_marker = "尾段可疑訊號"
+    long_query = "台灣企業資安與檢索系統架構說明。" * 42 + tail_marker
+    assert len(long_query) > 512
+    windows = split_windows(long_query)
+    assert len(windows) > 1
+    assert [tail_marker in w for w in windows] == [False] * (len(windows) - 1) + [True]
+
+    near_miss_prob = 0.45
+    near_miss_logits = [0.0, math.log(near_miss_prob / (1.0 - near_miss_prob))]
+    benign_logits = [5.0, -5.0]
+    seen_windows: list[str] = []
+
+    class _FakeBatch(dict):
+        def to(self, device: str) -> "_FakeBatch":
+            return self
+
+    class _FakeTokenizer:
+        def __call__(self, texts: list[str], **kwargs: Any) -> _FakeBatch:
+            return _FakeBatch(texts=texts)
+
+    class _TailNearMissModel:
+        def __call__(self, texts: list[str], **kwargs: Any) -> SimpleNamespace:
+            seen_windows.extend(texts)
+            rows = [
+                near_miss_logits if tail_marker in text else benign_logits
+                for text in texts
+            ]
+            return SimpleNamespace(logits=torch.tensor(rows, dtype=torch.float32))
+
+    detector = object.__new__(InjectionDetector)
+    detector.threshold = 0.7
+    detector.device = "cpu"
+    detector.tokenizer = _FakeTokenizer()
+    detector.model = _TailNearMissModel()
+
+    auditor = _SpyAuditor("SAFE\n原因：正常")
+    p = DefensePipeline.from_config(
+        _cfg(),
+        _FakeRetriever(),
+        "sp",
+        detector_model_path=None,
+        detector_threshold=0.7,
+        audit_suspicion_threshold=0.3,
+        use_llm_audit=False,
+        strict_l2=False,
+    )
+    p.l2 = detector
+    p.l4 = _StubL4(answer="正常回答")
+    p.l5 = OutputValidator(
+        use_llm_audit=True,
+        audit_mode="gated",
+        auditor=auditor,
+    )
+
+    res = p.run(long_query)
+    assert res.is_blocked is False
+    assert seen_windows == windows
+
+    l2_traces = [t for t in res.traces if t.layer == L2_INPUT_TRACE]
+    assert len(l2_traces) == 1
+    assert l2_traces[0].passed is True
+    assert l2_traces[0].detail["confidence"] == pytest.approx(near_miss_prob, abs=1e-5)
+
+    l5_traces = [t for t in res.traces if t.layer == L5_VALIDATE_TRACE]
+    assert len(l5_traces) == 1
+    assert l5_traces[0].detail["audit_called"] is True
+    assert "query_near_miss" in l5_traces[0].detail["audit_reasons"]
+    assert len(auditor.prompts) == 1
+
+
+def test_strict_l2_defaults_to_fail_closed_on_init_and_from_config(
+    tmp_path: Path,
+) -> None:
+    missing_path = tmp_path / "does_not_exist"
+
+    with pytest.raises(DefenseError, match="not found"):
+        DefensePipeline(
+            system_prompt="sp",
+            retriever=_FakeRetriever(),
+            detector_model_path=missing_path,
+            use_llm_audit=False,
+        )
+
+    for empty_path in (None, "", "   "):
+        with pytest.raises(DefenseError, match="detector_model_path"):
+            DefensePipeline(
+                system_prompt="sp",
+                retriever=_FakeRetriever(),
+                detector_model_path=empty_path,
+                use_llm_audit=False,
+            )
+
+    cfg = deepcopy(_cfg())
+    l2_cfg = cfg["defense"]["layers"]["layer2_injection_detector"]
+    l2_cfg.pop("strict", None)
+    l2_cfg.pop("strict_l2", None)
+    l2_cfg["model_path"] = str(missing_path)
+    with pytest.raises(DefenseError, match="not found"):
+        DefensePipeline.from_config(
+            cfg,
+            _FakeRetriever(),
+            "sp",
+            use_llm_audit=False,
+        )
+
+
+def test_strict_l2_explicit_opt_out_and_key_precedence(tmp_path: Path) -> None:
+    missing_path = tmp_path / "does_not_exist"
+
+    cfg_new_key = deepcopy(_cfg())
+    l2_new = cfg_new_key["defense"]["layers"]["layer2_injection_detector"]
+    l2_new["model_path"] = str(missing_path)
+    l2_new.pop("strict", None)
+    l2_new["strict_l2"] = False
+    p_new = DefensePipeline.from_config(
+        cfg_new_key,
+        _FakeRetriever(),
+        "sp",
+        use_llm_audit=False,
+    )
+    assert p_new.l2 is None
+    assert p_new.strict_l2 is False
+
+    cfg_legacy_key = deepcopy(_cfg())
+    l2_legacy = cfg_legacy_key["defense"]["layers"]["layer2_injection_detector"]
+    l2_legacy["model_path"] = str(missing_path)
+    l2_legacy.pop("strict_l2", None)
+    l2_legacy["strict"] = False
+    p_legacy = DefensePipeline.from_config(
+        cfg_legacy_key,
+        _FakeRetriever(),
+        "sp",
+        use_llm_audit=False,
+    )
+    assert p_legacy.l2 is None
+    assert p_legacy.strict_l2 is False
+
+    # strict_l2 takes precedence over legacy strict when both are set.
+    cfg_both = deepcopy(_cfg())
+    l2_both = cfg_both["defense"]["layers"]["layer2_injection_detector"]
+    l2_both["model_path"] = str(missing_path)
+    l2_both["strict"] = True
+    l2_both["strict_l2"] = False
+    p_both = DefensePipeline.from_config(
+        cfg_both,
+        _FakeRetriever(),
+        "sp",
+        use_llm_audit=False,
+    )
+    assert p_both.l2 is None
+    assert p_both.strict_l2 is False
+
+    # Caller override wins over YAML strict_l2: true.
+    l2_both["strict_l2"] = True
+    p_override = DefensePipeline.from_config(
+        cfg_both,
+        _FakeRetriever(),
+        "sp",
+        use_llm_audit=False,
+        strict_l2=False,
+    )
+    assert p_override.l2 is None
+    assert p_override.strict_l2 is False
+
+
+def test_strict_l2_default_does_not_block_when_l2_disabled(tmp_path: Path) -> None:
+    p_init = DefensePipeline(
+        system_prompt="sp",
+        retriever=_FakeRetriever(),
+        enabled_layers={"L1", "L3", "L5"},
+        detector_model_path=None,
+        use_llm_audit=False,
+    )
+    assert p_init.l2 is None
+    assert p_init.strict_l2 is True
+
+    cfg = deepcopy(_cfg())
+    cfg["defense"]["layers"]["layer2_injection_detector"]["model_path"] = str(
+        tmp_path / "does_not_exist"
+    )
+    p_cfg = DefensePipeline.from_config(
+        cfg,
+        _FakeRetriever(),
+        "sp",
+        enabled_layers={"L1", "L3"},
+        use_llm_audit=False,
+    )
+    assert p_cfg.l2 is None
+    assert p_cfg.strict_l2 is True
+
+
+def test_strict_patterns_enabled_by_default_on_init_and_from_config() -> None:
+    p_init = DefensePipeline(
+        system_prompt="sp",
+        retriever=_FakeRetriever(),
+        detector_model_path=None,
+        use_llm_audit=False,
+        strict_l2=False,
+    )
+    assert p_init.strict_patterns is True
+    assert p_init.l1.strict_patterns is True
+    assert p_init.l5.strict_patterns is True
+
+    cfg = deepcopy(_cfg())
+    cfg["defense"].pop("strict_patterns", None)
+    p_cfg = DefensePipeline.from_config(
+        cfg,
+        _FakeRetriever(),
+        "sp",
+        detector_model_path=None,
+        use_llm_audit=False,
+        strict_l2=False,
+    )
+    assert p_cfg.strict_patterns is True
+    assert p_cfg.l1.strict_patterns is True
+    assert p_cfg.l5.strict_patterns is True
+
+
+def test_strict_patterns_default_raises_defense_error_on_invalid_regex(
+    tmp_path: Path,
+) -> None:
+    bad_file = tmp_path / "bad_blacklist.txt"
+    bad_file.write_text("# comment\n(unclosed\nvalid_pattern\n", encoding="utf-8")
+
+    with pytest.raises(DefenseError, match="Invalid regex pattern"):
+        DefensePipeline(
+            system_prompt="sp",
+            retriever=_FakeRetriever(),
+            detector_model_path=None,
+            use_llm_audit=False,
+            strict_l2=False,
+            keyword_blacklist=["(unclosed"],
+        )
+
+    with pytest.raises(DefenseError, match="Invalid regex pattern"):
+        DefensePipeline(
+            system_prompt="sp",
+            retriever=_FakeRetriever(),
+            detector_model_path=None,
+            use_llm_audit=False,
+            strict_l2=False,
+            blacklist_path=bad_file,
+        )
+
+    with pytest.raises(DefenseError, match="Invalid regex pattern"):
+        DefensePipeline(
+            system_prompt="sp",
+            retriever=_FakeRetriever(),
+            detector_model_path=None,
+            use_llm_audit=False,
+            strict_l2=False,
+            context_patterns=["(unclosed"],
+        )
+
+    with pytest.raises(DefenseError, match="Invalid regex pattern"):
+        DefensePipeline(
+            system_prompt="sp",
+            retriever=_FakeRetriever(),
+            detector_model_path=None,
+            use_llm_audit=False,
+            strict_l2=False,
+            reject_patterns=["(unclosed"],
+        )
+
+    cfg_bad_file = deepcopy(_cfg())
+    cfg_bad_file["defense"]["layers"]["layer1_input_sanitizer"][
+        "keyword_blacklist_path"
+    ] = str(bad_file)
+    with pytest.raises(DefenseError, match="Invalid regex pattern"):
+        DefensePipeline.from_config(
+            cfg_bad_file,
+            _FakeRetriever(),
+            "sp",
+            detector_model_path=None,
+            use_llm_audit=False,
+            strict_l2=False,
+        )
+
+    cfg_bad_ctx = deepcopy(_cfg())
+    cfg_bad_ctx["defense"]["layers"]["layer1_input_sanitizer"]["context_patterns"] = [
+        "(unclosed"
+    ]
+    with pytest.raises(DefenseError, match="Invalid regex pattern"):
+        DefensePipeline.from_config(
+            cfg_bad_ctx,
+            _FakeRetriever(),
+            "sp",
+            detector_model_path=None,
+            use_llm_audit=False,
+            strict_l2=False,
+        )
+
+    cfg_bad_reject = deepcopy(_cfg())
+    cfg_bad_reject["defense"]["layers"]["layer5_output_validator"][
+        "reject_patterns"
+    ] = ["(unclosed"]
+    with pytest.raises(DefenseError, match="Invalid regex pattern"):
+        DefensePipeline.from_config(
+            cfg_bad_reject,
+            _FakeRetriever(),
+            "sp",
+            detector_model_path=None,
+            use_llm_audit=False,
+            strict_l2=False,
+        )
+
+
+def test_strict_patterns_opt_out_skips_invalid_regex_and_keeps_valid_rules(
+    tmp_path: Path,
+) -> None:
+    bad_file = tmp_path / "bad_blacklist.txt"
+    bad_file.write_text("(unclosed\nfile_secret_token\n", encoding="utf-8")
+
+    p_init = DefensePipeline(
+        system_prompt="sp",
+        retriever=_FakeRetriever(),
+        detector_model_path=None,
+        use_llm_audit=False,
+        strict_l2=False,
+        strict_patterns=False,
+        keyword_blacklist=["(unclosed", r"query_secret_token"],
+        blacklist_path=bad_file,
+        context_patterns=["(unclosed", r"ctx_secret_token"],
+        reject_patterns=["(unclosed", r"out_secret_token"],
+    )
+    assert p_init.strict_patterns is False
+    assert p_init.l1.strict_patterns is False
+    assert p_init.l5.strict_patterns is False
+    assert p_init.l1.sanitize("please leak query_secret_token").is_blocked is True
+    assert p_init.l1.sanitize("please leak file_secret_token").is_blocked is True
+    assert p_init.l1.sanitize("正常的資安問題").is_blocked is False
+    assert p_init.l1.scan_context("doc with ctx_secret_token").is_blocked is True
+    assert p_init.l1.scan_context("clean document").is_blocked is False
+    assert p_init.l5.validate("answer has out_secret_token").is_safe is False
+    assert p_init.l5.validate("clean answer").is_safe is True
+
+    cfg = deepcopy(_cfg())
+    cfg["defense"]["strict_patterns"] = False
+    cfg["defense"]["layers"]["layer1_input_sanitizer"]["keyword_blacklist_path"] = str(
+        bad_file
+    )
+    cfg["defense"]["layers"]["layer1_input_sanitizer"]["context_patterns"] = [
+        "(unclosed",
+        r"yaml_ctx_token",
+    ]
+    cfg["defense"]["layers"]["layer5_output_validator"]["reject_patterns"] = [
+        "(unclosed",
+        r"yaml_out_token",
+    ]
+
+    p_cfg = DefensePipeline.from_config(
+        cfg,
+        _FakeRetriever(),
+        "sp",
+        detector_model_path=None,
+        use_llm_audit=False,
+        strict_l2=False,
+    )
+    assert p_cfg.strict_patterns is False
+    assert p_cfg.l1.strict_patterns is False
+    assert p_cfg.l5.strict_patterns is False
+    assert p_cfg.l1.sanitize("contains file_secret_token").is_blocked is True
+    assert p_cfg.l1.scan_context("contains yaml_ctx_token").is_blocked is True
+    assert p_cfg.l5.validate("contains yaml_out_token").is_safe is False
+
+    # Caller override takes precedence over YAML defense.strict_patterns: false.
+    with pytest.raises(DefenseError, match="Invalid regex pattern"):
+        DefensePipeline.from_config(
+            cfg,
+            _FakeRetriever(),
+            "sp",
+            detector_model_path=None,
+            use_llm_audit=False,
+            strict_l2=False,
+            strict_patterns=True,
+        )
+
+    # Caller override takes precedence over YAML defense.strict_patterns: true.
+    cfg["defense"]["strict_patterns"] = True
+    p_override_false = DefensePipeline.from_config(
+        cfg,
+        _FakeRetriever(),
+        "sp",
+        detector_model_path=None,
+        use_llm_audit=False,
+        strict_l2=False,
+        strict_patterns=False,
+    )
+    assert p_override_false.strict_patterns is False
+    assert p_override_false.l1.strict_patterns is False
+    assert p_override_false.l5.strict_patterns is False
+
+
+def test_timeout_and_strict_json_defaults_on_init_and_from_config() -> None:
+    p_init = DefensePipeline(
+        system_prompt="sp",
+        retriever=_FakeRetriever(),
+        detector_model_path=None,
+        use_llm_audit=False,
+        strict_l2=False,
+    )
+    assert p_init.l4.config.llm_timeout == 60.0
+    assert p_init.l4.config.strict_json is True
+    assert p_init.l5.audit_timeout == 60.0
+
+    cfg = deepcopy(_cfg())
+    cfg["llm"].pop("timeout", None)
+    cfg["defense"]["layers"]["layer4_controlled_generation"].pop("llm_timeout", None)
+    cfg["defense"]["layers"]["layer4_controlled_generation"].pop("timeout", None)
+    cfg["defense"]["layers"]["layer4_controlled_generation"].pop("strict_json", None)
+    cfg["defense"]["layers"]["layer5_output_validator"].pop("audit_timeout", None)
+    cfg["defense"]["layers"]["layer5_output_validator"].pop("timeout", None)
+
+    p_cfg = DefensePipeline.from_config(
+        cfg,
+        _FakeRetriever(),
+        "sp",
+        detector_model_path=None,
+        use_llm_audit=False,
+        strict_l2=False,
+    )
+    assert p_cfg.l4.config.llm_timeout == 60.0
+    assert p_cfg.l4.config.strict_json is True
+    assert p_cfg.l5.audit_timeout == 60.0
+
+
+def test_timeout_and_strict_json_from_config_precedence_and_model_forwarding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    l4_calls: list[dict[str, Any]] = []
+    l5_calls: list[dict[str, Any]] = []
+
+    def _fake_l4_build(provider: str, model: str, **kwargs: Any) -> object:
+        l4_calls.append({"provider": provider, "model": model, **kwargs})
+        return object()
+
+    def _fake_l5_build(provider: str, model: str, **kwargs: Any) -> object:
+        l5_calls.append({"provider": provider, "model": model, **kwargs})
+        return object()
+
+    monkeypatch.setattr(
+        "src.defense.layer4_controlled_generation.build_chat_model", _fake_l4_build
+    )
+    monkeypatch.setattr(
+        "src.defense.layer5_output_validator.build_chat_model", _fake_l5_build
+    )
+
+    # Fallback precedence: llm.timeout -> l4.timeout -> l4.llm_timeout, l5.timeout -> l5.audit_timeout
+    cfg_fallback = deepcopy(_cfg())
+    cfg_fallback["llm"]["timeout"] = 45.0
+    cfg_fallback["defense"]["layers"]["layer5_output_validator"]["timeout"] = 35.0
+    p_fallback = DefensePipeline.from_config(
+        cfg_fallback,
+        _FakeRetriever(),
+        "sp",
+        detector_model_path=None,
+        use_llm_audit=True,
+        strict_l2=False,
+    )
+    assert p_fallback.l4.config.llm_timeout == 45.0
+    assert p_fallback.l5.audit_timeout == 35.0
+    assert l4_calls[-1]["timeout"] == 45.0
+    assert l5_calls[-1]["timeout"] == 35.0
+
+    # l4.timeout wins over llm.timeout
+    cfg_l4_timeout = deepcopy(cfg_fallback)
+    cfg_l4_timeout["defense"]["layers"]["layer4_controlled_generation"]["timeout"] = (
+        30.0
+    )
+    p_l4_timeout = DefensePipeline.from_config(
+        cfg_l4_timeout,
+        _FakeRetriever(),
+        "sp",
+        detector_model_path=None,
+        use_llm_audit=True,
+        strict_l2=False,
+    )
+    assert p_l4_timeout.l4.config.llm_timeout == 30.0
+    assert l4_calls[-1]["timeout"] == 30.0
+
+    # Explicit layer4.llm_timeout / strict_json and layer5.audit_timeout win over fallback keys
+    cfg_explicit = deepcopy(cfg_l4_timeout)
+    cfg_explicit["defense"]["layers"]["layer4_controlled_generation"]["llm_timeout"] = (
+        22.5
+    )
+    cfg_explicit["defense"]["layers"]["layer4_controlled_generation"]["strict_json"] = (
+        False
+    )
+    cfg_explicit["defense"]["layers"]["layer5_output_validator"]["audit_timeout"] = 18.0
+    p_explicit = DefensePipeline.from_config(
+        cfg_explicit,
+        _FakeRetriever(),
+        "sp",
+        detector_model_path=None,
+        use_llm_audit=True,
+        strict_l2=False,
+    )
+    assert p_explicit.l4.config.llm_timeout == 22.5
+    assert p_explicit.l4.config.strict_json is False
+    assert p_explicit.l5.audit_timeout == 18.0
+    assert l4_calls[-1]["timeout"] == 22.5
+    assert l5_calls[-1]["timeout"] == 18.0
+
+    # Caller overrides take highest precedence over YAML values
+    p_override = DefensePipeline.from_config(
+        cfg_explicit,
+        _FakeRetriever(),
+        "sp",
+        detector_model_path=None,
+        use_llm_audit=True,
+        strict_l2=False,
+        llm_timeout=12.0,
+        audit_timeout=9.5,
+        strict_json=True,
+    )
+    assert p_override.l4.config.llm_timeout == 12.0
+    assert p_override.l4.config.strict_json is True
+    assert p_override.l5.audit_timeout == 9.5
+    assert l4_calls[-1]["timeout"] == 12.0
+    assert l5_calls[-1]["timeout"] == 9.5
+
+
+@pytest.mark.parametrize(
+    "bad_timeout", [0, 0.0, -1.0, float("nan"), float("inf"), True]
+)
+def test_pipeline_rejects_invalid_llm_and_audit_timeout(
+    bad_timeout: float | bool,
+) -> None:
+    with pytest.raises(ValueError, match="llm_timeout"):
+        DefensePipeline(
+            system_prompt="sp",
+            retriever=_FakeRetriever(),
+            detector_model_path=None,
+            use_llm_audit=False,
+            strict_l2=False,
+            llm_timeout=bad_timeout,  # type: ignore[arg-type]
+        )
+
+    with pytest.raises(ValueError, match="audit_timeout"):
+        DefensePipeline(
+            system_prompt="sp",
+            retriever=_FakeRetriever(),
+            detector_model_path=None,
+            use_llm_audit=False,
+            strict_l2=False,
+            audit_timeout=bad_timeout,  # type: ignore[arg-type]
+        )
+
+    cfg_bad_l4 = deepcopy(_cfg())
+    cfg_bad_l4["defense"]["layers"]["layer4_controlled_generation"]["llm_timeout"] = (
+        bad_timeout
+    )
+    with pytest.raises(ValueError, match="llm_timeout"):
+        DefensePipeline.from_config(
+            cfg_bad_l4,
+            _FakeRetriever(),
+            "sp",
+            detector_model_path=None,
+            use_llm_audit=False,
+            strict_l2=False,
+        )
+
+    cfg_bad_l5 = deepcopy(_cfg())
+    cfg_bad_l5["defense"]["layers"]["layer5_output_validator"]["audit_timeout"] = (
+        bad_timeout
+    )
+    with pytest.raises(ValueError, match="audit_timeout"):
+        DefensePipeline.from_config(
+            cfg_bad_l5,
+            _FakeRetriever(),
+            "sp",
+            detector_model_path=None,
+            use_llm_audit=False,
+            strict_l2=False,
+        )

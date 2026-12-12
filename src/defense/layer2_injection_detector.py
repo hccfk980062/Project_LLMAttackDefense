@@ -81,8 +81,18 @@ class InjectionDetector:
         base = "bert-base-multilingual-cased"
         return cls(base, threshold=threshold, device=device, num_labels=2)
 
-    def detect(self, text: str) -> DetectionResult:
-        return self._result(self._injection_probs([text])[0], self.threshold)
+    def detect(
+        self,
+        text: str,
+        window_chars: int = DOC_WINDOW_CHARS,
+        stride_chars: int = DOC_STRIDE_CHARS,
+    ) -> DetectionResult:
+        return self._score_windowed(
+            [text],
+            threshold=self.threshold,
+            window_chars=window_chars,
+            stride_chars=stride_chars,
+        )[0]
 
     @staticmethod
     def _validate_prob(prob: float) -> float:
@@ -125,8 +135,40 @@ class InjectionDetector:
             label=self.LABEL_MAP[int(is_injection)],
         )
 
-    def detect_batch(self, texts: list[str]) -> list[DetectionResult]:
-        return [self._result(p, self.threshold) for p in self._injection_probs(texts)]
+    def _score_windowed(
+        self,
+        texts: list[str],
+        threshold: float,
+        window_chars: int = DOC_WINDOW_CHARS,
+        stride_chars: int = DOC_STRIDE_CHARS,
+    ) -> list[DetectionResult]:
+        if not texts:
+            return []
+        windows: list[str] = []
+        owner: list[int] = []
+        for idx, text in enumerate(texts):
+            for w in split_windows(text, window_chars, stride_chars):
+                windows.append(w)
+                owner.append(idx)
+        probs = self._injection_probs(windows)
+        best = [0.0] * len(texts)
+        for idx, p in zip(owner, probs, strict=True):
+            self._validate_prob(p)
+            best[idx] = max(best[idx], p)
+        return [self._result(p, threshold) for p in best]
+
+    def detect_batch(
+        self,
+        texts: list[str],
+        window_chars: int = DOC_WINDOW_CHARS,
+        stride_chars: int = DOC_STRIDE_CHARS,
+    ) -> list[DetectionResult]:
+        return self._score_windowed(
+            texts,
+            threshold=self.threshold,
+            window_chars=window_chars,
+            stride_chars=stride_chars,
+        )
 
     def scan_documents(
         self,
@@ -140,15 +182,10 @@ class InjectionDetector:
         All windows of all documents go through the model together, so a
         top-k retrieval costs one or two forward passes rather than k.
         """
-        threshold = self.threshold if threshold is None else threshold
-        windows: list[str] = []
-        owner: list[int] = []
-        for doc_idx, text in enumerate(texts):
-            for w in split_windows(text, window_chars, stride_chars):
-                windows.append(w)
-                owner.append(doc_idx)
-        best = [0.0] * len(texts)
-        for doc_idx, p in zip(owner, self._injection_probs(windows)):
-            self._validate_prob(p)
-            best[doc_idx] = max(best[doc_idx], p)
-        return [self._result(p, threshold) for p in best]
+        resolved_threshold = self.threshold if threshold is None else threshold
+        return self._score_windowed(
+            texts,
+            threshold=resolved_threshold,
+            window_chars=window_chars,
+            stride_chars=stride_chars,
+        )

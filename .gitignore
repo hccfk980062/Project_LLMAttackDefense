@@ -41,3 +41,8 @@ logs/
 
 # API uploads (see api/routers/documents.py)
 data/uploads/
+
+# Docs prompt notes
+docs/*_prompts.md
+docs/prompts/
+

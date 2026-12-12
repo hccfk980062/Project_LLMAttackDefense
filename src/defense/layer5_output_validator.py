@@ -222,6 +222,7 @@ class OutputValidator:
         self.output_format = output_format
         self.max_output_chars = max_output_chars
         self.audit_timeout = audit_timeout
+        self.strict_patterns = strict_patterns
 
         # Legacy simple-keyword list (kept for caller compatibility).
         # Prefer reject_patterns for production use.

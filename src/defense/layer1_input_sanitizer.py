@@ -74,6 +74,7 @@ class InputSanitizer:
         self.max_length = max_length
         self.strip_html = strip_html
         self.normalize_unicode = normalize_unicode
+        self.strict_patterns = strict_patterns
         raw_context_patterns = (
             context_patterns
             if context_patterns is not None

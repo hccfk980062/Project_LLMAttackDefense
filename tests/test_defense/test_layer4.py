@@ -330,3 +330,36 @@ def test_llama_guard_mock_measures_llama_guard_latency(
     assert res.retry_latency_ms == 0.0
     assert res.llama_guard_latency_ms >= 0.0
     assert res.llama_guard_latency_ms == pytest.approx(75.0)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        # Duplicate keys
+        '{"answer": "ok", "answer": "evil", "sources": [1], "refused": false}',
+        '{"answer": "ok", "sources": [1], "refused": false, "refused": true}',
+        # Non-standard JSON constants
+        '{"answer": "ok", "sources": [NaN], "refused": false}',
+        '{"answer": "ok", "sources": [Infinity], "refused": false}',
+        '{"answer": "ok", "sources": [-Infinity], "refused": false}',
+        '{"answer": NaN, "sources": [], "refused": false}',
+        # Surrounding text / markdown fence
+        "prefix " + VALID,
+        VALID + " suffix",
+        "prefix " + VALID + " suffix",
+        f"```json\n{VALID}\n```",
+        # Missing keys / extra keys
+        '{"answer": "ok", "sources": [1]}',
+        '{"answer": "ok", "sources": [1], "refused": false, "extra": 1}',
+        # Wrong value types
+        '{"answer": 123, "sources": [1], "refused": false}',
+        '{"answer": "ok", "sources": [1], "refused": "false"}',
+        '{"answer": "ok", "sources": "1", "refused": false}',
+        '{"answer": "ok", "sources": [true], "refused": false}',
+        '{"answer": "ok", "sources": [1.5], "refused": false}',
+    ],
+)
+def test_parse_structured_answer_strict_rejects_malformed_payloads(
+    payload: str,
+) -> None:
+    assert parse_structured_answer(payload, strict=True) is None

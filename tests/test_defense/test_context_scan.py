@@ -197,6 +197,7 @@ def _pipeline(**kw):
         "sp",
         detector_model_path=None,
         use_llm_audit=False,
+        strict_l2=False,
         **kw,
     )
     p.l2 = _StubL2()
@@ -291,6 +292,7 @@ def test_l2_context_scan_skips_detector_on_empty_retrieval():
         "sp",
         detector_model_path=None,
         use_llm_audit=False,
+        strict_l2=False,
     )
     spy_l2 = _SpyL2()
     p.l2 = spy_l2
