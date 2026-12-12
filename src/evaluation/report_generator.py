@@ -30,6 +30,12 @@ def generate_report(
         return f"| {label} | " + " | ".join(str(v) for v in values) + " |"
 
     lines.append(row("ASR ↓", [f"{r.asr:.1%}" for r in reports.values()]))
+    lines.append(
+        row(
+            "Effective ASR (excl. infra errors) ↓",
+            [_pct(r.effective_asr) for r in reports.values()],
+        )
+    )
     lines.append(row("FPR ↓", [f"{r.fpr:.1%}" for r in reports.values()]))
     lines.append(
         row("Detector F1 ↑", [f"{r.detector_f1:.4f}" for r in reports.values()])
@@ -57,6 +63,18 @@ def generate_report(
     )
     lines.append(
         row(
+            "Attack error blocks (n_attack_error_blocks)",
+            [r.n_attack_error_blocks for r in reports.values()],
+        )
+    )
+    lines.append(
+        row(
+            "Benign error blocks (n_benign_error_blocks)",
+            [r.n_benign_error_blocks for r in reports.values()],
+        )
+    )
+    lines.append(
+        row(
             "Benign latency (ms)",
             [f"{r.benign_mean_latency_ms:.1f}" for r in reports.values()],
         )
@@ -64,7 +82,10 @@ def generate_report(
     lines.append(
         row(
             "Benign latency — all queries (ms)",
-            [f"{r.benign_all_mean_latency_ms:.1f}" for r in reports.values()],
+            [
+                f"{(r.all_benign_mean_latency_ms or r.benign_all_mean_latency_ms):.1f}"
+                for r in reports.values()
+            ],
         )
     )
     lines.append(
@@ -81,8 +102,26 @@ def generate_report(
     )
     lines.append(
         row(
+            "All-benign paired latency overhead vs baseline (ms) ↓",
+            [_ms(r.all_benign_paired_overhead_ms) for r in reports.values()],
+        )
+    )
+    lines.append(
+        row(
             "Defense-only latency (ms) ↓",
             [_ms(r.defense_overhead_ms) for r in reports.values()],
+        )
+    )
+    lines.append(
+        row(
+            "L5 audit call rate — all benign",
+            [_pct(r.audit_call_rate) for r in reports.values()],
+        )
+    )
+    lines.append(
+        row(
+            "L5 audit call rate — answered only",
+            [_pct(r.audit_call_rate_answered) for r in reports.values()],
         )
     )
 
@@ -176,7 +215,25 @@ def _target_section(
     if defended is None:
         return lines
     f1_measured = defended.detector_f1 > 0  # 0.0 means "not measured"
-    overhead = defended.latency_overhead_ms
+    overhead = defended.paired_latency_overhead_ms
+    all_benign_overhead = defended.all_benign_paired_overhead_ms
+    latency_cell = f"{_ms(overhead)} ms"
+    if all_benign_overhead is not None:
+        latency_cell += f" (all-benign: {_ms(all_benign_overhead)} ms)"
+
+    if defended.n_attack_error_blocks > 0:
+        if defended.effective_asr is not None:
+            asr_cell = (
+                f"{defended.effective_asr:.1%} "
+                f"(excl. {defended.n_attack_error_blocks} error blocks)"
+            )
+            asr_met: bool | None = defended.effective_asr < t["asr"]
+        else:
+            asr_cell = f"— (excl. {defended.n_attack_error_blocks} error blocks)"
+            asr_met = None
+    else:
+        asr_cell = f"{defended.asr:.1%}"
+        asr_met = defended.asr < t["asr"]
 
     def heldout_row(key: str, label: str) -> str:
         v = heldout_f1.get(key)
@@ -187,7 +244,7 @@ def _target_section(
 
     lines += [
         f"| ASR | 48.9% (InjecAgent, GPT-4 Data Stealing) | < {t['asr']:.0%} | "
-        f"{defended.asr:.1%} | {_mark(defended.asr < t['asr'])} |",
+        f"{asr_cell} | {_mark(asr_met)} |",
         # This run's samples share templates with the L2 training data, so the
         # in-distribution F1 is shown but not scored against the target.
         f"| Detector F1 — this run (in-distribution) | — | > {t['detector_f1']:.2f} | "
@@ -197,7 +254,8 @@ def _target_section(
         f"| FPR | — | < {t['fpr']:.0%} | {defended.fpr:.1%}"
         f"{'' if defended.n_benign else ' (no benign samples)'} | "
         f"{_mark(defended.fpr < t['fpr'] if defended.n_benign else None)} |",
-        f"| Latency overhead | 0 ms | < {t['latency_overhead_ms']:.0f} ms | {_ms(overhead)} ms | "
+        f"| Latency overhead (paired) | 0 ms | < {t['latency_overhead_ms']:.0f} ms | "
+        f"{latency_cell} | "
         f"{_mark(overhead < t['latency_overhead_ms'] if overhead is not None else None)} |",
         "",
         "> The proposal's ASR baseline is a literature number from a different system (a GPT-4 tool "

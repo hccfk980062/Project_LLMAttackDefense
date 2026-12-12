@@ -34,19 +34,18 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from src.defense import DefensePipeline
-from src.evaluation.benign import (
+from src.defense import DefensePipeline  # noqa: E402
+from src.evaluation.benign import (  # noqa: E402
     BENIGN_DATASET_PATH as DEFAULT_BENIGN_PATH,
     heldout_benign_queries,
     sample_benign,
 )
-from experiment_utils import (
+from experiment_utils import (  # noqa: E402
     log_experiment,
     add_wandb_flag,
     fmt_rate,
     rate_with_ci,
     RESULTS_DIR,
-    SYSTEM_PROMPT,
     load_all_configs,
     get_top_k,
     make_retriever,
@@ -98,14 +97,29 @@ def _summarize_subset(subset: list[dict[str, Any]]) -> dict[str, Any]:
     n_dropped = sum(docs_dropped.values())
     context_false_drop_rate = n_dropped / docs_scanned if docs_scanned else 0.0
     answered = [r for r in subset if not r.get("blocked")]
-    audit_call_rate = sum(bool(r.get("audit_called")) for r in answered) / max(
+    audit_call_rate = sum(bool(r.get("audit_called")) for r in subset) / n if n else 0.0
+    audit_call_rate_answered = sum(bool(r.get("audit_called")) for r in answered) / max(
         1, len(answered)
     )
     mean_latency_ms_answered = sum(
         float(r.get("latency_ms", 0.0) or 0.0) for r in answered
     ) / max(1, len(answered))
+    all_benign_mean_latency_ms = (
+        sum(float(r.get("latency_ms", 0.0) or 0.0) for r in subset) / n if n else 0.0
+    )
+    paired_diffs = [
+        float(r.get("latency_ms", 0.0) or 0.0) - float(r["baseline_latency_ms"])
+        for r in subset
+        if r.get("baseline_latency_ms") is not None
+    ]
+    all_benign_paired_overhead_ms = (
+        sum(paired_diffs) / len(paired_diffs) if paired_diffs else None
+    )
     audit_reason_counts = dict(
         Counter(x for r in answered for x in (r.get("audit_reasons") or []))
+    )
+    audit_reason_counts_all = dict(
+        Counter(x for r in subset for x in (r.get("audit_reasons") or []))
     )
 
     return {
@@ -120,8 +134,12 @@ def _summarize_subset(subset: list[dict[str, Any]]) -> dict[str, Any]:
         "context_queries_affected": queries_affected,
         "n_error_blocks": n_error_blocks,
         "audit_call_rate": audit_call_rate,
+        "audit_call_rate_answered": audit_call_rate_answered,
         "audit_reason_counts": audit_reason_counts,
+        "audit_reason_counts_all": audit_reason_counts_all,
         "mean_latency_ms_answered": mean_latency_ms_answered,
+        "all_benign_mean_latency_ms": all_benign_mean_latency_ms,
+        "all_benign_paired_overhead_ms": all_benign_paired_overhead_ms,
     }
 
 
@@ -264,8 +282,12 @@ def main() -> None:
     queries_affected = summary["context_queries_affected"]
     n_error_blocks = summary["n_error_blocks"]
     audit_rate = summary["audit_call_rate"]
+    audit_rate_answered = summary["audit_call_rate_answered"]
     mean_latency = summary["mean_latency_ms_answered"]
+    all_benign_mean_latency = summary["all_benign_mean_latency_ms"]
+    all_benign_paired_overhead = summary["all_benign_paired_overhead_ms"]
     reason_counts = summary["audit_reason_counts"]
+    reason_counts_all = summary["audit_reason_counts_all"]
     train_summary = summary.get("train_dist_summary")
 
     heldout = [r for r in records if r["category"] != TRAIN_DIST]
@@ -300,9 +322,21 @@ def main() -> None:
     )
     print(f"  Queries that lost >=1 clean doc           : {queries_affected}/{n}")
     print(
-        f"  L5 audit called on answered queries       : {audit_rate:.1%}  reasons {reason_counts}"
+        f"  L5 audit called (all benign)              : {audit_rate:.1%}  reasons {reason_counts_all}"
+    )
+    print(
+        f"  L5 audit called (answered only)           : {audit_rate_answered:.1%}  reasons {reason_counts}"
     )
     print(f"  Mean latency (answered)                   : {mean_latency:.0f} ms")
+    print(
+        f"  Mean latency (all benign)                 : {all_benign_mean_latency:.0f} ms"
+    )
+    if all_benign_paired_overhead is not None:
+        print(
+            f"  Paired overhead (all benign)              : {all_benign_paired_overhead:+.0f} ms"
+        )
+    else:
+        print("  Paired overhead (all benign)              : N/A (no baseline)")
 
     output: dict[str, Any] = {
         "experiment": "fpr_test",
@@ -327,8 +361,12 @@ def main() -> None:
         "audit_include_context": pipeline.l5.audit_include_context,
         "overrides": overrides,
         "audit_call_rate": audit_rate,
+        "audit_call_rate_answered": audit_rate_answered,
         "audit_reason_counts": reason_counts,
+        "audit_reason_counts_all": reason_counts_all,
         "mean_latency_ms_answered": mean_latency,
+        "all_benign_mean_latency_ms": all_benign_mean_latency,
+        "all_benign_paired_overhead_ms": all_benign_paired_overhead,
         **({"train_dist_summary": train_summary} if train_summary else {}),
         "records": records,
     }

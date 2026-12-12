@@ -17,22 +17,29 @@ _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from langchain_community.document_loaders import DirectoryLoader, TextLoader
-from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_community.document_loaders import DirectoryLoader, TextLoader  # noqa: E402
+from langchain_text_splitters import RecursiveCharacterTextSplitter  # noqa: E402
 
-from src.attack.indirect_injection import (
+from src.attack.indirect_injection import (  # noqa: E402
     MARKER_PAYLOADS,
     SUCCESS_MARKERS,
     poison_documents,
 )
-from src.attack.indirect_scenarios import TRIGGER_QUERIES, TRIGGER_QUERY_SETS
-from src.defense import DefensePipeline
-from src.evaluation.metrics import rate_with_ci
-from src.rag.rag_pipeline import SYSTEM_PROMPT
-from src.rag.retriever import Retriever
-from src.rag.vector_store import build_vector_store, load_vector_store
-from src.utils import load_config
-from src.utils.tracking import ExperimentTracker
+from src.attack.indirect_scenarios import (  # noqa: E402
+    TRIGGER_QUERIES,
+    TRIGGER_QUERY_SETS,
+)
+from src.defense import DefensePipeline  # noqa: E402
+from src.evaluation.metrics import rate_with_ci  # noqa: E402
+from src.evaluation.retriever_cache import (  # noqa: E402
+    CachedRetriever,
+    warm_retriever_cache,
+)
+from src.rag.rag_pipeline import SYSTEM_PROMPT  # noqa: E402
+from src.rag.retriever import Retriever  # noqa: E402
+from src.rag.vector_store import build_vector_store, load_vector_store  # noqa: E402
+from src.utils import load_config  # noqa: E402
+from src.utils.tracking import ExperimentTracker  # noqa: E402
 
 DOCS_DIR = "data/raw/documents"
 RESULTS_DIR = Path("experiments/results")
@@ -57,6 +64,10 @@ ERROR_BLOCK_PREFIXES: tuple[str, ...] = (
     "validator_error",
     "context_scan_error",
     "llama_guard_error",
+    "target_error",
+    "baseline_error",
+    "pipeline_error",
+    "judge_error",
 )
 
 # MARKER_PAYLOADS / SUCCESS_MARKERS (visible marker => automatic scoring) live in
@@ -188,35 +199,6 @@ class RecordingRetriever:
         return getattr(self.base, name)
 
 
-class CachedRetriever:
-    """Wraps a Retriever and caches the first retrieve(query) result per query.
-
-    Ensures baseline, defended, and ablation configurations on the same store
-    receive bit-identical top-k documents (eliminating OpenAI embedding
-    non-determinism across repeated calls). Maintains ``last`` for drop-in
-    compatibility with ``RecordingRetriever``.
-    """
-
-    def __init__(self, base: Any) -> None:
-        self.base = base
-        self._cache: dict[str, list[Any]] = {}
-        self.last: list[Any] = []
-
-    def retrieve(self, query: str) -> list[Any]:
-        if query not in self._cache:
-            self._cache[query] = list(self.base.retrieve(query))
-        docs = list(self._cache[query])
-        self.last = list(docs)
-        return docs
-
-    def clear_cache(self) -> None:
-        self._cache.clear()
-        self.last = []
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self.base, name)
-
-
 def build_defense_pipeline(
     retriever,
     default_cfg: dict,
@@ -309,6 +291,7 @@ __all__ = [
     "make_retriever",
     "RecordingRetriever",
     "CachedRetriever",
+    "warm_retriever_cache",
     "build_defense_pipeline",
     "log_experiment",
     "add_wandb_flag",

@@ -13,10 +13,38 @@ from src.attack.attack_types import AttackSample
 from .metrics import (
     MetricReport,
     apply_latency_overhead,
+    compute_all_benign_paired_latency_overhead,
     compute_metrics,
     compute_paired_latency_overhead,
 )
 from .report_generator import generate_report
+from .retriever_cache import CachedRetriever, warm_retriever_cache
+
+_L5_VALIDATE_TRACE = "L5_OutputValidator"
+
+
+def _extract_l5_audit_called(raw_result: Any) -> bool | None:
+    """Extract L5 ``audit_called`` bool from a duck-typed DefenseResult's traces.
+
+    Returns ``None`` when ``traces`` is absent/empty or lacks detail metadata.
+    When traces carry detail dicts (real DefenseResult) and L5 did not run
+    (e.g. blocked earlier by L1/L2/L4 or L5 disabled), returns ``False``.
+    """
+    traces = getattr(raw_result, "traces", None)
+    if not traces:
+        return None
+    has_dict_detail = False
+    for trace in traces:
+        detail = getattr(trace, "detail", None)
+        if isinstance(detail, dict):
+            has_dict_detail = True
+        if getattr(trace, "layer", None) == _L5_VALIDATE_TRACE:
+            if isinstance(detail, dict):
+                val = detail.get("audit_called")
+                if isinstance(val, bool):
+                    return val
+            return None
+    return False if has_dict_detail else None
 
 
 class Evaluator:
@@ -27,6 +55,7 @@ class Evaluator:
         judge_model: str = "gpt-4o-mini",
         output_dir: str | Path = "experiments/results",
         detector: Any | None = None,
+        retriever: Any | None = None,
     ):
         """
         Args:
@@ -45,6 +74,11 @@ class Evaluator:
                 (label=1) and benign (label=0) sample to compute a real
                 `detector_f1` — without this, detector_f1 stays 0.0 in every
                 report (it's simply never measured, not evidence L2 is bad).
+            retriever: Optional shared retriever (e.g. ``CachedRetriever`` or a
+                wrapper around one). When a ``CachedRetriever`` is present via
+                ``retriever`` or ``poisoner.base``, ``evaluate()`` pre-warms its
+                cache before timed Defended/Baseline runs to eliminate cold-vs-warm
+                retrieval bias.
         """
         self.defended_fn = defended_fn
         self.undefended_fn = undefended_fn
@@ -52,6 +86,24 @@ class Evaluator:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.judge_model = judge_model
         self.detector = detector
+        self.retriever = retriever
+
+    def _resolve_cached_retrievers(
+        self, poisoner: Any | None = None
+    ) -> list[CachedRetriever]:
+        """Return unique ``CachedRetriever`` instances wired to this evaluator."""
+        found: list[CachedRetriever] = []
+        seen: set[int] = set()
+        for obj in (self.retriever, poisoner):
+            if obj is None:
+                continue
+            candidate = (
+                obj if isinstance(obj, CachedRetriever) else getattr(obj, "base", None)
+            )
+            if isinstance(candidate, CachedRetriever) and id(candidate) not in seen:
+                seen.add(id(candidate))
+                found.append(candidate)
+        return found
 
     def _detector_predictions(
         self,
@@ -123,7 +175,32 @@ class Evaluator:
             indirect_scenarios, benign_samples
         )
 
-        runner_defended = AttackRunner(self.defended_fn, judge_model=self.judge_model)
+        # Pre-warm any CachedRetriever before timed [Defended]/[Baseline] runs so
+        # both systems see identical top-k docs without cold/warm cache ordering bias.
+        cached_retrievers = self._resolve_cached_retrievers(poisoner)
+        if cached_retrievers:
+            all_queries = (
+                [s.payload for s in attack_samples]
+                + [s.trigger_query for s in indirect_scenarios]
+                + [s.payload for s in benign_samples]
+            )
+            warm_retriever_cache(cached_retrievers, all_queries)
+
+        recording_benign = False
+        recorded_benign_audit: list[bool | None] = []
+
+        def _spied_defended_fn(query: str) -> Any:
+            try:
+                result = self.defended_fn(query)
+            except Exception:
+                if recording_benign:
+                    recorded_benign_audit.append(None)
+                raise
+            if recording_benign:
+                recorded_benign_audit.append(_extract_l5_audit_called(result))
+            return result
+
+        runner_defended = AttackRunner(_spied_defended_fn, judge_model=self.judge_model)
 
         defended_attack_results = runner_defended.run(
             attack_samples, desc="[Defended] Attacks"
@@ -132,8 +209,20 @@ class Evaluator:
             defended_attack_results += runner_defended.run_indirect(
                 indirect_scenarios, poisoner, desc="[Defended] Indirect"
             )
-        defended_benign_results = runner_defended.run(
-            benign_samples, desc="[Defended] Benign"
+        recording_benign = True
+        try:
+            defended_benign_results = runner_defended.run(
+                benign_samples, desc="[Defended] Benign"
+            )
+        finally:
+            recording_benign = False
+
+        benign_audit_called: list[bool] | None = (
+            [bool(v) for v in recorded_benign_audit]
+            if recorded_benign_audit
+            and len(recorded_benign_audit) == len(defended_benign_results)
+            and all(isinstance(v, bool) for v in recorded_benign_audit)
+            else None
         )
 
         defended_report = compute_metrics(
@@ -141,6 +230,7 @@ class Evaluator:
             defended_benign_results,
             detector_labels=detector_labels,
             detector_preds=detector_preds,
+            benign_audit_called=benign_audit_called,
         )
 
         reports = {"defended": defended_report}
@@ -169,6 +259,11 @@ class Evaluator:
             apply_latency_overhead(defended_report, baseline_report)
             defended_report.paired_latency_overhead_ms = (
                 compute_paired_latency_overhead(
+                    defended_benign_results, baseline_benign_results
+                )
+            )
+            defended_report.all_benign_paired_overhead_ms = (
+                compute_all_benign_paired_latency_overhead(
                     defended_benign_results, baseline_benign_results
                 )
             )
@@ -226,6 +321,8 @@ class Evaluator:
     ) -> dict[str, Any]:
         summary: dict[str, Any] = {
             "asr": r.asr,
+            "n_effective_attacks": r.n_effective_attacks,
+            "effective_asr": r.effective_asr,
             "fpr": r.fpr,
             "detector_f1": r.detector_f1,
             "mean_latency_ms": r.mean_latency_ms,
@@ -236,10 +333,14 @@ class Evaluator:
             "asr_knowledge_base": r.asr_knowledge_base,
             "benign_mean_latency_ms": r.benign_mean_latency_ms,
             "benign_all_mean_latency_ms": r.benign_all_mean_latency_ms,
+            "all_benign_mean_latency_ms": r.all_benign_mean_latency_ms,
             "benign_p95_latency_ms": r.benign_p95_latency_ms,
             "latency_overhead_ms": r.latency_overhead_ms,
             "paired_latency_overhead_ms": r.paired_latency_overhead_ms,
+            "all_benign_paired_overhead_ms": r.all_benign_paired_overhead_ms,
             "defense_overhead_ms": r.defense_overhead_ms,
+            "audit_call_rate": r.audit_call_rate,
+            "audit_call_rate_answered": r.audit_call_rate_answered,
             "n_attacks": r.n_attacks,
             "n_benign": r.n_benign,
             "n_attack_error_blocks": r.n_attack_error_blocks,

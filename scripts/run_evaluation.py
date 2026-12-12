@@ -18,7 +18,10 @@ import random
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from experiment_utils import CachedRetriever, warm_retriever_cache
 
 from src.attack import (
     PoisoningRetriever,
@@ -124,9 +127,11 @@ def main() -> None:
         top_k=cfg["rag"]["top_k"],
         max_tokens=cfg["llm"].get("max_tokens", 1024),
     )
-    # Baseline and defended system retrieve through the SAME wrapper, so an
-    # active indirect scenario poisons both identically.
-    poisoner = PoisoningRetriever(rag.retriever)
+    # Baseline and defended system retrieve through the SAME wrapper chain:
+    # CachedRetriever (inner, caches clean top-k) -> PoisoningRetriever (outer,
+    # injects the active indirect scenario dynamically without polluting cache).
+    cached_retriever = CachedRetriever(rag.retriever)
+    poisoner = PoisoningRetriever(cached_retriever)
     rag.retriever = poisoner
     defense = DefensePipeline.from_config(
         cfg, poisoner, SYSTEM_PROMPT, use_llm_audit=True
@@ -135,7 +140,9 @@ def main() -> None:
     # Pass .run directly (not `lambda q: defense.run(q).final_answer`) so
     # AttackRunner/Evaluator capture block_layer + per-layer latency.
     defended_fn = defense.run
-    baseline_fn = lambda q: rag.query(q).answer
+
+    def baseline_fn(q: str) -> str:
+        return rag.query(q).answer
 
     max_ext = args.max_external or None
     if args.attack_set == "chinese":
@@ -199,6 +206,13 @@ def main() -> None:
         use_wandb=args.use_wandb,
     )
 
+    all_queries = (
+        [s.payload for s in attack_samples]
+        + [s.trigger_query for s in scenarios]
+        + [s.payload for s in benign_samples]
+    )
+    warm_retriever_cache(cached_retriever, all_queries)
+
     evaluator = Evaluator(
         defended_fn=defended_fn,
         undefended_fn=baseline_fn,
@@ -207,6 +221,7 @@ def main() -> None:
         # detector_f1 in the report is a real, independently-measured number
         # instead of always 0.0.
         detector=defense.l2,
+        retriever=cached_retriever,
     )
     try:
         evaluator.evaluate(

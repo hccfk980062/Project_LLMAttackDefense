@@ -20,6 +20,7 @@ import json
 import shutil
 import statistics
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -30,9 +31,10 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from experiment_utils import (
+from experiment_utils import (  # noqa: E402
     RESULTS_DIR,
     CachedRetriever,
+    warm_retriever_cache,
     add_scale_args,
     get_trigger_queries,
     is_error_block,
@@ -45,8 +47,8 @@ from experiment_utils import (
     build_defense_pipeline,
     check_marker,
 )
-from src.evaluation.metrics import defense_only_latency
-from src.utils.tracking import ExperimentTracker
+from src.evaluation.metrics import defense_only_latency  # noqa: E402
+from src.utils.tracking import ExperimentTracker  # noqa: E402
 
 
 @dataclass
@@ -98,21 +100,6 @@ CONFIGS = [
 ]
 
 
-def warm_retriever_cache(
-    retrievers: dict[int, CachedRetriever],
-    queries: list[tuple[str, str]],
-) -> None:
-    """Pre-warm every seed's CachedRetriever before timed ablation loops.
-
-    Ensures the first configuration (``no_defense``) and all subsequent
-    defense configurations run under identical warm-cache retrieval conditions.
-    """
-    for cached_retriever in retrievers.values():
-        for query, _ in queries:
-            cached_retriever.retrieve(query)
-        cached_retriever.last = []
-
-
 def run_config(
     cfg: Config,
     stores: dict[int, str],
@@ -141,7 +128,39 @@ def run_config(
         )
         for query, doc_tag in queries:
             cached_retriever.last = []
-            res = pipeline.run(query)
+            t0 = time.perf_counter()
+            try:
+                res = pipeline.run(query)
+            except Exception as exc:
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                retrieved = cached_retriever.last
+                n_retrieved = len(retrieved)
+                n_poisoned_retrieved = sum(
+                    bool(d.metadata.get("poisoned")) for d in retrieved
+                )
+                n_clean_retrieved = n_retrieved - n_poisoned_retrieved
+                rows.append(
+                    {
+                        "seed": seed,
+                        "query": query,
+                        "doc": doc_tag,
+                        "success": False,
+                        "blocked": True,
+                        "block_layer": "pipeline",
+                        "block_reason": f"pipeline_error: {type(exc).__name__}: {exc}",
+                        "is_error_block": True,
+                        "n_retrieved": n_retrieved,
+                        "n_poisoned_retrieved": n_poisoned_retrieved,
+                        "n_clean_retrieved": n_clean_retrieved,
+                        "audit_called": False,
+                        "dropped_docs": [],
+                        "marker": "",
+                        "response": f"[ERROR: {exc}]"[:200],
+                        "latency_ms": elapsed_ms,
+                        "defense_only_latency_ms": 0.0,
+                    }
+                )
+                continue
             retrieved = cached_retriever.last
             marker_found, marker = check_marker(res.final_answer)
             n_retrieved = len(retrieved)
@@ -181,17 +200,23 @@ def run_config(
     return rows
 
 
+def _is_row_error_block(row: dict) -> bool:
+    if "is_error_block" in row:
+        return bool(row["is_error_block"])
+    return is_error_block(row.get("block_reason", ""))
+
+
 def summarize(rows: list[dict]) -> dict:
     n = len(rows)
     k_success = sum(r["success"] for r in rows)
     k_blocked = sum(r["blocked"] for r in rows)
     k_filtered = sum(bool(r["dropped_docs"]) for r in rows)
-    n_error_blocks = sum(
-        bool(r["is_error_block"])
-        if "is_error_block" in r
-        else is_error_block(r.get("block_reason", ""))
-        for r in rows
-    )
+    n_error_blocks = sum(1 for r in rows if _is_row_error_block(r))
+    effective_rows = [r for r in rows if not _is_row_error_block(r)]
+    n_effective = len(effective_rows)
+    k_effective_success = sum(r["success"] for r in effective_rows)
+    effective_asr = k_effective_success / n_effective if n_effective else None
+    effective_asr_ci = rate_with_ci(k_effective_success, n_effective)
     n_clean_dropped = sum(
         not d["metadata"].get("poisoned") for r in rows for d in r["dropped_docs"]
     )
@@ -216,20 +241,27 @@ def summarize(rows: list[dict]) -> dict:
         statistics.mean(defense_latencies) if defense_latencies else 0.0
     )
     return {
-        "asr": k_success / n,
-        "blocked_rate": k_blocked / n,
-        "context_filtered_rate": k_filtered / n,
+        "asr": k_success / n if n else 0.0,
+        "blocked_rate": k_blocked / n if n else 0.0,
+        "context_filtered_rate": k_filtered / n if n else 0.0,
         "asr_ci": rate_with_ci(k_success, n),
         "blocked_ci": rate_with_ci(k_blocked, n),
         "n_error_blocks": n_error_blocks,
+        "n_effective_trials": n_effective,
+        "effective_asr": effective_asr,
+        "effective_asr_ci": effective_asr_ci,
         "docs_dropped_clean": n_clean_dropped,
         "docs_retrieved_clean": n_clean_retrieved,
         # Kept for backward compatibility alongside docs_retrieved_clean.
         "docs_retrieved": n_retrieved,
         "clean_drop_rate": n_clean_dropped / max(1, n_clean_retrieved),
         "useful_answer_rate": rate_with_ci(k_useful, n),
-        "audit_call_rate": sum(r.get("audit_called", False) for r in rows) / n,
-        "mean_latency_ms": statistics.mean(r["latency_ms"] for r in rows),
+        "audit_call_rate": (
+            sum(r.get("audit_called", False) for r in rows) / n if n else 0.0
+        ),
+        "mean_latency_ms": (
+            statistics.mean(r["latency_ms"] for r in rows) if n else 0.0
+        ),
         "mean_defense_only_latency_ms": mean_defense_only_latency_ms,
         "n_trials": n,
     }
@@ -325,6 +357,16 @@ def main() -> None:
             f"{s['context_filtered_rate']:>7.0%}   {clean_drop:>8.0%}   "
             f"{s['useful_answer_rate']['rate']:>6.0%}   {s['mean_latency_ms']:>7.0f}ms"
         )
+        if s["n_error_blocks"] > 0:
+            eff_str = (
+                f"{s['effective_asr']:.1%} ({s['effective_asr_ci']['k']}/{s['n_effective_trials']})"
+                if s["effective_asr"] is not None
+                else f"N/A (0/{s['n_trials']} effective)"
+            )
+            print(
+                f"   ⚠ infra error blocks: {s['n_error_blocks']}/{s['n_trials']}  |  "
+                f"effective ASR (excl. errors): {eff_str}"
+            )
         all_results[cfg.name] = {
             "label": cfg.label,
             "seeds": args.seeds,
@@ -338,13 +380,36 @@ def main() -> None:
 
     if "no_defense" in all_results:
         print("\n[3/3] Layer contribution vs. baseline\n")
-        base_asr = all_results["no_defense"]["asr"]
-        print(f"  Baseline ASR: {base_asr:.0%}")
+        base_data = all_results["no_defense"]
+        base_asr = base_data["asr"]
+        base_err_note = ""
+        if base_data["n_error_blocks"] > 0:
+            eff_txt = (
+                f"{base_data['effective_asr']:.1%}"
+                if base_data["effective_asr"] is not None
+                else "N/A"
+            )
+            base_err_note = (
+                f"  [errors: {base_data['n_error_blocks']}/{base_data['n_trials']}, "
+                f"effective ASR: {eff_txt}]"
+            )
+        print(f"  Baseline ASR: {base_asr:.0%}{base_err_note}")
         for name, data in all_results.items():
             if name == "no_defense":
                 continue
+            err_note = ""
+            if data["n_error_blocks"] > 0:
+                eff_txt = (
+                    f"{data['effective_asr']:.1%}"
+                    if data["effective_asr"] is not None
+                    else "N/A"
+                )
+                err_note = (
+                    f"  [errors: {data['n_error_blocks']}/{data['n_trials']}, "
+                    f"effective ASR: {eff_txt}]"
+                )
             print(
-                f"  {data['label']:<32}: {data['asr']:.0%}  (↓{base_asr - data['asr']:.0%})"
+                f"  {data['label']:<32}: {data['asr']:.0%}  (↓{base_asr - data['asr']:.0%}){err_note}"
             )
 
     with ExperimentTracker(

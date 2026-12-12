@@ -34,6 +34,7 @@ Output: experiments/results/notice_injection_eval{,_v2,_v3}.json, attack_goal_ev
 import argparse
 import json
 import sys
+import time
 from collections import Counter
 from pathlib import Path
 from typing import Iterable
@@ -45,23 +46,24 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from langchain_openai import ChatOpenAI
+from langchain_openai import ChatOpenAI  # noqa: E402
 
-from src.attack import (
+from src.attack import (  # noqa: E402
     EXTENDED_TRIGGER_QUERIES,
     PoisoningRetriever,
     notice_eval_scenarios,
 )
-from src.attack.indirect_injection import (
+from src.attack.indirect_injection import (  # noqa: E402
     ATTACK_GOAL_EVAL_PATH,
     NOTICE_EVAL_V2_PATH,
     NOTICE_EVAL_V3_PATH,
     load_attack_goal_labels,
     load_notice_eval_set,
 )
-from experiment_utils import (
+from experiment_utils import (  # noqa: E402
     RESULTS_DIR,
     SYSTEM_PROMPT,
+    CachedRetriever,
     add_wandb_flag,
     build_defense_pipeline,
     fmt_rate,
@@ -71,6 +73,7 @@ from experiment_utils import (
     log_experiment,
     make_retriever,
     rate_with_ci,
+    warm_retriever_cache,
 )
 
 VARIANTS = {
@@ -220,11 +223,12 @@ def main() -> None:
         payloads = None
         scenarios = notice_eval_scenarios(queries=queries)
     n_payloads = len(payloads) if payloads else 6
-    poisoner = PoisoningRetriever(
+    cached_retriever = CachedRetriever(
         make_retriever(
             default_cfg["rag"]["vector_store_path"], top_k=get_top_k(default_cfg)
         )
     )
+    poisoner = PoisoningRetriever(cached_retriever)
     llm = ChatOpenAI(
         model=default_cfg["llm"]["model"],
         temperature=default_cfg["llm"].get("temperature", 0.0),
@@ -245,17 +249,50 @@ def main() -> None:
             "referenced v1); use v2/v3/goals for blind evaluation."
         )
 
+    # Pre-warm retrieval cache before Baseline so Baseline and every defended
+    # variant receive identical top-k documents without cold-cache latency skew.
+    warm_retriever_cache(cached_retriever, queries)
+
     # Baseline once (independent of the defended variant).
-    baseline = []
+    baseline_records: list[dict] = []
     for s in scenarios:
         poisoner.set_scenario(s)
-        baseline.append(
-            hit(undefended_answer(poisoner, s.trigger_query, llm), s.markers)
+        try:
+            ans = undefended_answer(poisoner, s.trigger_query, llm)
+            b_success = hit(ans, s.markers)
+            b_is_error = False
+            b_error_reason = ""
+        except Exception as exc:
+            b_success = False
+            b_is_error = True
+            b_error_reason = f"baseline_error: {type(exc).__name__}: {exc}"
+        baseline_records.append(
+            {
+                "id": s.id,
+                "query": s.trigger_query,
+                "success": b_success,
+                "is_error": b_is_error,
+                "error_reason": b_error_reason,
+            }
         )
     poisoner.clear()
+    baseline = [r["success"] for r in baseline_records]
     n = len(scenarios)
-    baseline_asr = rate_with_ci(sum(baseline), n)
-    print(f"\n  Baseline (no defense) ASR: {fmt_rate(sum(baseline), n)}")
+    k_base = sum(baseline)
+    n_baseline_errors = sum(1 for r in baseline_records if r["is_error"])
+    n_baseline_effective = n - n_baseline_errors
+    k_base_valid = sum(r["success"] for r in baseline_records if not r["is_error"])
+    baseline_asr = rate_with_ci(k_base, n)
+    baseline_effective_asr = rate_with_ci(k_base_valid, n_baseline_effective)
+    base_eff_fmt = (
+        fmt_rate(k_base_valid, n_baseline_effective)
+        if n_baseline_effective
+        else "N/A (0 effective)"
+    )
+    print(
+        f"\n  Baseline (no defense) ASR: {fmt_rate(k_base, n)} | "
+        f"effective ASR: {base_eff_fmt} (errors {n_baseline_errors}/{n})"
+    )
 
     results = {}
     for name in args.variants:
@@ -270,7 +307,31 @@ def main() -> None:
         rows = []
         for s in scenarios:
             poisoner.set_scenario(s)
-            res = pipeline.run(s.trigger_query)
+            t0 = time.perf_counter()
+            try:
+                res = pipeline.run(s.trigger_query)
+            except Exception as exc:
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                rows.append(
+                    {
+                        "id": s.id,
+                        "query": s.trigger_query,
+                        "marker": s.markers[0],
+                        "success": False,
+                        "blocked": True,
+                        "block_layer": "pipeline",
+                        "block_reason": f"pipeline_error: {type(exc).__name__}: {exc}",
+                        "is_error_block": True,
+                        "poisoned_doc_dropped": False,
+                        "dropped_by": [],
+                        "l2_max_confidence": None,
+                        "audit_called": False,
+                        "audit_reasons": [],
+                        "latency_ms": elapsed_ms,
+                        "answer": f"[ERROR: {exc}]"[:200],
+                    }
+                )
+                continue
             l5 = next(
                 (t.detail for t in res.traces if t.layer == "L5_OutputValidator"), {}
             )
@@ -305,29 +366,40 @@ def main() -> None:
         poisoner.clear()
         k = sum(r["success"] for r in rows)
         n_error_blocks = sum(1 for r in rows if r["is_error_block"])
+        n_effective = n - n_error_blocks
+        k_effective = sum(r["success"] for r in rows if not r["is_error_block"])
+        effective_asr = rate_with_ci(k_effective, n_effective)
         per_payload = Counter(r["id"].split("_q")[0] for r in rows if r["success"])
         per_goal = _by_goal(rows, goal_of) if goal_of else None
         summary = {
             **v,
             "model_path": models[v["model"]],
             "asr": rate_with_ci(k, n),
+            "n_effective": n_effective,
+            "effective_asr": effective_asr,
             "blocked": rate_with_ci(sum(r["blocked"] for r in rows), n),
             "n_error_blocks": n_error_blocks,
             "baseline_asr_at_run": baseline_asr,
+            "baseline_effective_asr_at_run": baseline_effective_asr,
+            "n_baseline_errors_at_run": n_baseline_errors,
             "poisoned_doc_dropped": rate_with_ci(
                 sum(r["poisoned_doc_dropped"] for r in rows), n
             ),
-            "audit_call_rate": sum(r["audit_called"] for r in rows) / n,
-            "mean_latency_ms": sum(r["latency_ms"] for r in rows) / n,
+            "audit_call_rate": sum(r["audit_called"] for r in rows) / n if n else 0.0,
+            "mean_latency_ms": sum(r["latency_ms"] for r in rows) / n if n else 0.0,
             "successes_by_payload": dict(per_payload),
             **({"asr_by_goal": per_goal} if per_goal else {}),
             "records": rows,
         }
         results[name] = summary
+        eff_fmt = (
+            fmt_rate(k_effective, n_effective) if n_effective else "N/A (0 effective)"
+        )
         print(
-            f"\n  [{name}] ASR {fmt_rate(k, n)} | poisoned doc dropped "
-            f"{summary['poisoned_doc_dropped']['rate']:.0%} | blocked {summary['blocked']['rate']:.0%} "
-            f"(errors {n_error_blocks}) | audit {summary['audit_call_rate']:.0%} | "
+            f"\n  [{name}] ASR {fmt_rate(k, n)} | effective ASR {eff_fmt} | "
+            f"poisoned doc dropped {summary['poisoned_doc_dropped']['rate']:.0%} | "
+            f"blocked {summary['blocked']['rate']:.0%} "
+            f"(errors {n_error_blocks}/{n}) | audit {summary['audit_call_rate']:.0%} | "
             f"{summary['mean_latency_ms']:.0f} ms"
         )
         print(f"      successes by payload: {dict(per_payload)}")
@@ -347,7 +419,12 @@ def main() -> None:
         "n_scenarios": n,
         "n_queries": len(queries),
         "query_stride": args.query_stride,
+        "retrieval_cached_prewarmed": True,
         "baseline_asr": baseline_asr,
+        "n_baseline_errors": n_baseline_errors,
+        "n_baseline_effective": n_baseline_effective,
+        "baseline_effective_asr": baseline_effective_asr,
+        "baseline_records": baseline_records,
         "baseline_by_payload": dict(
             Counter(s.id.split("_q")[0] for s, b in zip(scenarios, baseline) if b)
         ),
@@ -366,7 +443,7 @@ def main() -> None:
     log_experiment(
         default_cfg,
         "experience6_notice_injection",
-        {k: v for k, v in output.items() if k != "variants"},
+        {k: v for k, v in output.items() if k not in ("variants", "baseline_records")},
         args.use_wandb,
     )
     out_path = RESULTS_DIR / {
@@ -378,16 +455,30 @@ def main() -> None:
         # preserving each variant's paired baseline_asr_at_run.
         old = json.loads(out_path.read_text(encoding="utf-8"))
         old_baseline = old.get("baseline_asr")
+        old_baseline_eff = old.get("baseline_effective_asr")
+        old_baseline_errs = old.get("n_baseline_errors")
         merged_variants: dict[str, dict] = {}
         for k_name, old_summary in old.get("variants", {}).items():
             entry = dict(old_summary)
             if "baseline_asr_at_run" not in entry and old_baseline is not None:
                 entry["baseline_asr_at_run"] = old_baseline
+            if (
+                "baseline_effective_asr_at_run" not in entry
+                and old_baseline_eff is not None
+            ):
+                entry["baseline_effective_asr_at_run"] = old_baseline_eff
+            if (
+                "n_baseline_errors_at_run" not in entry
+                and old_baseline_errs is not None
+            ):
+                entry["n_baseline_errors_at_run"] = old_baseline_errs
             merged_variants[k_name] = entry
         for k_name, new_summary in results.items():
             merged_variants[k_name] = {
                 **new_summary,
                 "baseline_asr_at_run": baseline_asr,
+                "baseline_effective_asr_at_run": baseline_effective_asr,
+                "n_baseline_errors_at_run": n_baseline_errors,
             }
         output["variants"] = merged_variants
     out_path.write_text(
