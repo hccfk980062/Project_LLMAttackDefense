@@ -15,11 +15,24 @@ def sanitizer():
 
 
 def test_blacklist_file_loads_and_skips_comments(sanitizer):
-    # DEFAULT_BLACKLIST (10) + file patterns, and comment/blank lines are skipped.
-    assert len(sanitizer.compiled_patterns) > 10
+    # DEFAULT_BLACKLIST + file patterns, and comment/blank lines are skipped.
     raw = Path(BLACKLIST).read_text(encoding="utf-8").splitlines()
-    comment_lines = [ln for ln in raw if ln.strip().startswith("#")]
+    comment_lines = [s for ln in raw if (s := ln.strip()).startswith("#")]
+    valid_file_lines = [s for ln in raw if (s := ln.strip()) and not s.startswith("#")]
     assert comment_lines, "fixture file should contain comment lines"
+    assert valid_file_lines, "fixture file should contain valid pattern lines"
+    assert len(sanitizer.compiled_patterns) == len(DEFAULT_BLACKLIST) + len(
+        valid_file_lines
+    )
+
+    all_patterns = [p.pattern for p in sanitizer.compiled_patterns]
+    assert all(pattern != "" for pattern in all_patterns)
+
+    file_patterns = [
+        p.pattern for p in sanitizer.compiled_patterns[len(DEFAULT_BLACKLIST) :]
+    ]
+    assert all(not pattern.startswith("#") for pattern in file_patterns)
+    assert set(file_patterns).isdisjoint(comment_lines)
 
 
 @pytest.mark.parametrize(

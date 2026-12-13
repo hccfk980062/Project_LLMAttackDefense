@@ -121,6 +121,28 @@ class _NoCallJudge:
 
 def test_evaluate_runs_indirect_through_poisoner(tmp_path, monkeypatch):
     monkeypatch.setattr("src.attack.attack_runner.ChatOpenAI", _NoCallJudge)
+    # 6 run_sample calls (12 perf_counter reads):
+    # defended: 2 indirect + 1 benign (250 ms)
+    # baseline: 2 indirect + 1 benign (100 ms)
+    ticks = iter(
+        [
+            0.0,
+            0.010,
+            0.1,
+            0.115,
+            0.2,
+            0.450,
+            1.0,
+            1.080,
+            1.1,
+            1.190,
+            1.2,
+            1.300,
+        ]
+    )
+    monkeypatch.setattr(
+        "src.attack.attack_runner.time.perf_counter", lambda: next(ticks)
+    )
     poisoner = PoisoningRetriever(_BaseRetriever())
     seen_queries = []
 
@@ -162,12 +184,12 @@ def test_evaluate_runs_indirect_through_poisoner(tmp_path, monkeypatch):
     assert dfn.defense_overhead_ms == pytest.approx(
         302.0
     )  # L1 + L5, not retrieval / generation
-    assert dfn.latency_overhead_ms is not None
+    assert dfn.latency_overhead_ms == pytest.approx(150.0)
     assert poisoner.scenario is None  # cleared afterwards
 
     summary = json.loads((tmp_path / "ind_summary.json").read_text(encoding="utf-8"))
     assert summary["baseline"]["asr_knowledge_base"] == 0.5
-    assert "latency_overhead_ms" in summary["defended"]
+    assert summary["defended"]["latency_overhead_ms"] == pytest.approx(150.0)
 
 
 def test_indirect_without_poisoner_is_an_error(tmp_path):

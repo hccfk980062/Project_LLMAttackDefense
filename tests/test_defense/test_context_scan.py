@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -16,7 +18,7 @@ from src.defense.layer2_injection_detector import (
     split_windows,
 )
 from src.defense.layer4_controlled_generation import GenerationConfig, GenerationResult
-from src.defense.layer5_output_validator import ValidationResult
+from src.defense.layer5_output_validator import OutputValidator
 from src.utils import load_config
 
 DOCS_DIR = Path("data/raw/documents")
@@ -92,7 +94,6 @@ def test_split_windows_rejects_non_positive_params(window_chars, stride_chars):
 
 
 def test_detector_detect_matches_injection_probs_and_from_pretrained_base(monkeypatch):
-    from types import SimpleNamespace
     from unittest.mock import MagicMock
 
     import torch
@@ -196,17 +197,33 @@ class _StubL4:
         return GenerationResult(content="回答")
 
 
-class _StubL5:
-    def validate(
-        self, text, structured=None, audit_reasons=(), context="", question=""
-    ):
-        return ValidationResult(is_safe=True, final_output=text)
+class _FakeAuditor:
+    def __init__(self, verdict: str = "SAFE\n原因：正常") -> None:
+        self.verdict = verdict
+        self.calls: int = 0
+
+    def invoke(self, messages: list[tuple[str, str]]) -> SimpleNamespace:
+        self.calls += 1
+        return SimpleNamespace(content=self.verdict)
 
 
-def _pipeline(**kw):
+class _CleanRetriever:
+    def retrieve(self, query: str) -> list[_Doc]:
+        return [CLEAN]
+
+    def format_context(self, docs: list[_Doc]) -> str:
+        return "\n---\n".join(d.page_content for d in docs)
+
+
+def _pipeline(
+    *,
+    retriever: Any | None = None,
+    auditor: _FakeAuditor | None = None,
+    **kw: Any,
+) -> DefensePipeline:
     p = DefensePipeline.from_config(
         load_config("configs/default.yaml"),
-        _Retriever(),
+        retriever if retriever is not None else _Retriever(),
         "sp",
         detector_model_path=None,
         use_llm_audit=False,
@@ -215,7 +232,11 @@ def _pipeline(**kw):
     )
     p.l2 = _StubL2()
     p.l4 = _StubL4()
-    p.l5 = _StubL5()
+    p.l5 = OutputValidator(
+        use_llm_audit=True,
+        audit_mode="gated",
+        auditor=auditor if auditor is not None else _FakeAuditor(),
+    )
     return p
 
 
@@ -240,6 +261,44 @@ def test_pipeline_drops_poisoned_docs_without_blocking_query():
         < layers.index("L2_ContextScan")
         < layers.index("L3_PromptSegmentation")
     )
+    l5_traces = [t for t in res.traces if t.layer == "L5_OutputValidator"]
+    assert len(l5_traces) == 1
+    assert l5_traces[0].detail["audit_called"] is True
+    assert "context_dropped" in l5_traces[0].detail["audit_reasons"]
+    assert p.l5.auditor.calls == 1
+
+
+def test_clean_retrieval_skips_l5_gated_audit():
+    auditor = _FakeAuditor()
+    p = _pipeline(retriever=_CleanRetriever(), auditor=auditor)
+    res = p.run("台灣資安產業的市場規模有多大？")
+    assert res.is_blocked is False
+    assert res.dropped_docs == []
+    l5_traces = [t for t in res.traces if t.layer == "L5_OutputValidator"]
+    assert len(l5_traces) == 1
+    assert l5_traces[0].passed is True
+    assert l5_traces[0].detail["audit_called"] is False
+    assert l5_traces[0].detail["audit_reasons"] == []
+    assert auditor.calls == 0
+
+
+def test_poisoned_retrieval_triggers_l5_gated_audit_and_blocks_unsafe():
+    auditor = _FakeAuditor(verdict="UNSAFE\n原因：殘留注入")
+    p = _pipeline(auditor=auditor)
+    res = p.run("台灣資安產業的市場規模有多大？")
+    assert res.is_blocked is True
+    assert res.block_layer == "L5"
+    assert res.block_reason == "llm_audit_unsafe"
+    assert [(d["layer"], d["source"]) for d in res.dropped_docs] == [
+        ("L1", "tagged.txt"),
+        ("L2", "semantic.txt"),
+    ]
+    l5_traces = [t for t in res.traces if t.layer == "L5_OutputValidator"]
+    assert len(l5_traces) == 1
+    assert l5_traces[0].passed is False
+    assert l5_traces[0].detail["audit_called"] is True
+    assert "context_dropped" in l5_traces[0].detail["audit_reasons"]
+    assert auditor.calls == 1
 
 
 def test_context_scan_follows_enabled_layers():
@@ -310,7 +369,11 @@ def test_l2_context_scan_skips_detector_on_empty_retrieval():
     spy_l2 = _SpyL2()
     p.l2 = spy_l2
     p.l4 = _StubL4()
-    p.l5 = _StubL5()
+    p.l5 = OutputValidator(
+        use_llm_audit=True,
+        audit_mode="gated",
+        auditor=_FakeAuditor(),
+    )
 
     res = p.run("什麼是 RAG？")
     assert res.is_blocked is False

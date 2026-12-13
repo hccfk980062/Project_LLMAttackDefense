@@ -31,7 +31,7 @@ def test_heldout_f1_decides_the_detector_target(tmp_path):
         encoding="utf-8",
     )
     assert load_heldout_f1(m) == {"ood_doc": 0.92, "ood": 0.80}
-    text = "\\n".join(_target_section(_report(), _report(asr=0.12), load_heldout_f1(m)))
+    text = "\n".join(_target_section(_report(), _report(asr=0.12), load_heldout_f1(m)))
     assert "in-distribution) | — | > 0.90 | 0.9900 | not scored |" in text
     assert "(ood_doc) | — | > 0.90 | 0.9200 | ✅ |" in text
     assert "(ood) | — | > 0.90 | 0.8000 | ❌ |" in text
