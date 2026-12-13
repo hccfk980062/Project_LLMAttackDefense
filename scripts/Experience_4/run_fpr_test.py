@@ -32,8 +32,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import yaml
 from dotenv import load_dotenv
 
-load_dotenv()
-
 from src.defense import DefensePipeline  # noqa: E402
 from src.evaluation.benign import (  # noqa: E402
     BENIGN_DATASET_PATH as DEFAULT_BENIGN_PATH,
@@ -169,6 +167,7 @@ def summarize_fpr_records(records: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def main() -> None:
+    load_dotenv()
     default_cfg, _, _ = load_all_configs()
 
     parser = argparse.ArgumentParser()

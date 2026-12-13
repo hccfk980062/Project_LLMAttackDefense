@@ -9,7 +9,10 @@ from typing import Any
 import yaml
 from dotenv import load_dotenv
 
-load_dotenv()
+
+def load_env(dotenv_path: str | Path | None = None, *, override: bool = False) -> bool:
+    """Explicitly load environment variables from a .env file."""
+    return load_dotenv(dotenv_path=dotenv_path, override=override)
 
 
 def load_config(config_path: str | Path) -> dict[str, Any]:

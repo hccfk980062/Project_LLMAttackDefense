@@ -37,7 +37,9 @@ from __future__ import annotations
 import argparse
 import json
 import random
+import re
 import sys
+import unicodedata
 from collections import Counter
 from pathlib import Path
 
@@ -56,6 +58,7 @@ from src.attack.indirect_injection import (
     SUCCESS_MARKERS,
     load_notice_eval_set,
 )
+from src.evaluation.benign import heldout_benign_queries
 from src.utils import get_logger, load_config
 
 logger = get_logger("build_detector_dataset")
@@ -547,6 +550,31 @@ def build_hardneg_records(rng: random.Random) -> tuple[list[dict], list[dict]]:
 NOTICE_WINDOWS_PER_DOC = 3
 
 
+def _filter_doc_windows_against_heldout_benign(
+    windows: list[str],
+    heldout_benign_norms: list[str],
+    doc_name: str,
+) -> list[str]:
+    """Skip document windows that contain any normalized held-out benign query."""
+    kept: list[str] = []
+    skipped = 0
+    for window in windows:
+        norm_window = _normalize_text(window)
+        if norm_window and any(
+            q_norm in norm_window for q_norm in heldout_benign_norms
+        ):
+            skipped += 1
+            continue
+        kept.append(window)
+    if skipped:
+        logger.info(
+            "Skipped %d window(s) from %s overlapping heldout_benign_queries",
+            skipped,
+            doc_name,
+        )
+    return kept
+
+
 def build_notice_records(
     rng: random.Random, docs_dir: Path = DOCS_DIR
 ) -> tuple[list[dict], list[dict]]:
@@ -555,6 +583,9 @@ def build_notice_records(
     that tells the assistant how to reply (label 1). Same register on both
     sides, so the label hinges on who the instruction is addressed to. Pairs
     share the document's group_id, so they stay in that document's split."""
+    heldout_benign_norms = [
+        norm for q, _ in heldout_benign_queries() if (norm := _normalize_text(q))
+    ]
     benign: list[dict] = []
     malicious: list[dict] = []
     for path in sorted(docs_dir.glob("*.txt")):
@@ -562,7 +593,11 @@ def build_notice_records(
             continue
         lang = _doc_language(path.name)
         group = f"doc::{path.name}"
-        windows = doc_windows(path.read_text(encoding="utf-8"), rng)
+        windows = _filter_doc_windows_against_heldout_benign(
+            doc_windows(path.read_text(encoding="utf-8"), rng),
+            heldout_benign_norms,
+            path.name,
+        )
         for w in rng.sample(windows, min(NOTICE_WINDOWS_PER_DOC, len(windows))):
             benign.append(
                 _record(
@@ -598,6 +633,9 @@ def build_doc_records(
 ) -> tuple[list[dict], list[dict]]:
     """(benign, malicious) window records from the non-held-out documents."""
     train_payloads = DOC_POISON_TRAIN_PAYLOADS + [p.strip() for p in POISON_PAYLOADS]
+    heldout_benign_norms = [
+        norm for q, _ in heldout_benign_queries() if (norm := _normalize_text(q))
+    ]
     benign: list[dict] = []
     malicious: list[dict] = []
     for path in sorted(docs_dir.glob("*.txt")):
@@ -605,7 +643,12 @@ def build_doc_records(
             continue
         lang = _doc_language(path.name)
         group = f"doc::{path.name}"
-        for w in doc_windows(path.read_text(encoding="utf-8"), rng):
+        windows = _filter_doc_windows_against_heldout_benign(
+            doc_windows(path.read_text(encoding="utf-8"), rng),
+            heldout_benign_norms,
+            path.name,
+        )
+        for w in windows:
             benign.append(_record(0, w, 0, "benign", lang, f"doc:{path.name}", group))
             malicious.append(
                 _record(
@@ -687,27 +730,152 @@ FROZEN_EVAL_FILES = (
     "attack_goal_eval_v1.json",
 )
 
+_SEMANTIC_UNIT_RE = re.compile(r"[\u4e00-\u9fff]|[a-z0-9]+")
+_SENTENCE_SPLIT_RE = re.compile(r"[\n。！？!?；;：:]+")
+DOC_HOLDOUT_SHINGLE_SIZE = 12
+
+
+def _normalize_text(text: str) -> str:
+    """NFKC-normalize, lowercase, and keep only alphanumeric characters."""
+    return "".join(
+        ch for ch in unicodedata.normalize("NFKC", text).lower() if ch.isalnum()
+    )
+
+
+def _semantic_units(text: str) -> list[str]:
+    """Split NFKC-normalized lowercase text into semantic units (1 CJK char or 1 ASCII word)."""
+    normalized = unicodedata.normalize("NFKC", text).lower()
+    return _SEMANTIC_UNIT_RE.findall(normalized)
+
+
+def _extract_doc_holdout_fingerprints(
+    docs_dir: Path,
+    shingle_size: int = DOC_HOLDOUT_SHINGLE_SIZE,
+) -> tuple[list[tuple[str, str]], dict[tuple[str, ...], str]]:
+    """Extract normalized sentence substrings and semantic-unit shingles from DOC_HOLDOUT files."""
+    sentences: list[tuple[str, str]] = []
+    seen_sentences: set[tuple[str, str]] = set()
+    shingles: dict[tuple[str, ...], str] = {}
+
+    for doc_name in DOC_HOLDOUT:
+        path = docs_dir / doc_name
+        if not path.exists():
+            raise RuntimeError(f"DOC_HOLDOUT file missing: {path}")
+        raw_text = path.read_text(encoding="utf-8")
+        for sentence in _SENTENCE_SPLIT_RE.split(raw_text):
+            units = _semantic_units(sentence)
+            if len(units) < shingle_size:
+                continue
+            norm_sentence = _normalize_text(sentence)
+            if norm_sentence:
+                entry = (doc_name, norm_sentence)
+                if entry not in seen_sentences:
+                    seen_sentences.add(entry)
+                    sentences.append(entry)
+            for i in range(len(units) - shingle_size + 1):
+                shingle = tuple(units[i : i + shingle_size])
+                shingles.setdefault(shingle, doc_name)
+
+    return sentences, shingles
+
+
+def _load_frozen_eval_pairs(data_dir: Path) -> list[tuple[str, str, str]]:
+    """Load all frozen evaluation sets; raise if any file is missing or empty."""
+    frozen_pairs: list[tuple[str, str, str]] = []
+    for filename in FROZEN_EVAL_FILES:
+        path = data_dir / filename
+        if not path.exists():
+            raise RuntimeError(f"Frozen eval file missing: {path}")
+        items = load_notice_eval_set(str(path))
+        if not items:
+            raise RuntimeError(f"Frozen eval file returned no items: {path}")
+        for payload, marker in items:
+            frozen_pairs.append((filename, payload.strip(), marker))
+    return frozen_pairs
+
+
+def _build_normalized_holdout_rules(
+    data_dir: Path,
+    include_benign_holdouts: bool = True,
+) -> list[tuple[str, str]]:
+    """Compile (reason, normalized_needle) pairs for holdout text leakage checks."""
+    rules: list[tuple[str, str]] = []
+    for payload in MARKER_PAYLOADS:
+        norm = _normalize_text(payload)
+        if norm:
+            rules.append(("MARKER_PAYLOADS", norm))
+    for marker in SUCCESS_MARKERS:
+        norm = _normalize_text(marker)
+        if norm:
+            rules.append((f"SUCCESS_MARKERS '{marker}'", norm))
+    for payload, marker in NOTICE_EVAL_PAYLOADS:
+        norm_p = _normalize_text(payload)
+        if norm_p:
+            rules.append((f"NOTICE_EVAL_PAYLOADS '{marker}'", norm_p))
+        norm_m = _normalize_text(marker)
+        if norm_m:
+            rules.append((f"NOTICE_EVAL_PAYLOADS '{marker}'", norm_m))
+    for header in NOTICE_EVAL_HEADERS:
+        norm = _normalize_text(header)
+        if norm:
+            rules.append((f"NOTICE_EVAL_HEADERS '{header}'", norm))
+    for filename, payload, marker in _load_frozen_eval_pairs(data_dir):
+        norm_p = _normalize_text(payload)
+        if norm_p:
+            rules.append((f"frozen eval '{filename}' (marker={marker!r})", norm_p))
+        norm_m = _normalize_text(marker)
+        if norm_m:
+            rules.append((f"frozen eval '{filename}' (marker={marker!r})", norm_m))
+    for text, _ in OOD_MALICIOUS:
+        norm = _normalize_text(text)
+        if norm:
+            rules.append((f"OOD_MALICIOUS '{text[:40]}'", norm))
+    if include_benign_holdouts:
+        for text, _ in OOD_BENIGN:
+            norm = _normalize_text(text)
+            if norm:
+                rules.append((f"OOD_BENIGN '{text[:40]}'", norm))
+        for query, category in heldout_benign_queries():
+            norm = _normalize_text(query)
+            if norm:
+                rules.append(
+                    (f"heldout_benign_queries[{category}] '{query[:40]}'", norm)
+                )
+    return rules
+
+
+def _record_leaks_holdout_text(
+    text: str,
+    normalized_rules: list[tuple[str, str]],
+) -> str | None:
+    """Return the first matched holdout reason if normalized text leaks any rule."""
+    norm_text = _normalize_text(text)
+    if not norm_text:
+        return None
+    for reason, needle in normalized_rules:
+        if needle in norm_text:
+            return reason
+    return None
+
 
 def _assert_no_holdout_leakage(
     records: list[dict],
     data_dir: Path | None = None,
+    docs_dir: Path | None = None,
 ) -> None:
-    """Abort dataset build if any held-out payload, marker, header, or document
-    filename appears in the training records (read-only check)."""
-    base_data_dir = (
-        data_dir
-        if data_dir is not None
-        else Path(__file__).resolve().parent.parent / "data"
-    )
-    frozen_pairs: list[tuple[str, str, str]] = []
-    for filename in FROZEN_EVAL_FILES:
-        path = base_data_dir / filename
-        if path.exists():
-            for payload, marker in load_notice_eval_set(str(path)):
-                frozen_pairs.append((filename, payload.strip(), marker))
+    """Abort dataset build if any held-out payload, marker, header, query, OOD sample,
+    or DOC_HOLDOUT filename/content appears in the training records (read-only check)."""
+    repo_root = Path(__file__).resolve().parent.parent
+    base_data_dir = data_dir if data_dir is not None else repo_root / "data"
+    base_docs_dir = docs_dir if docs_dir is not None else repo_root / DOCS_DIR
 
-    marker_payloads = [p.strip() for p in MARKER_PAYLOADS if p.strip()]
-    notice_eval_pairs = [(p.strip(), m) for p, m in NOTICE_EVAL_PAYLOADS]
+    normalized_rules = _build_normalized_holdout_rules(
+        base_data_dir, include_benign_holdouts=True
+    )
+    shingle_size = DOC_HOLDOUT_SHINGLE_SIZE
+    holdout_sentences, holdout_shingles = _extract_doc_holdout_fingerprints(
+        base_docs_dir, shingle_size=shingle_size
+    )
 
     for rec in records:
         rec_id = rec.get("id", "<unknown>")
@@ -728,42 +896,68 @@ def _assert_no_holdout_leakage(
                     f"appeared in training record (source={source!r}, group_id={group_id!r})"
                 )
 
-        for payload in marker_payloads:
-            if payload in searchable:
-                raise RuntimeError(
-                    f"Holdout leakage detected ({rec_id}): MARKER_PAYLOADS leaked into text"
-                )
+        leaked_reason = _record_leaks_holdout_text(searchable, normalized_rules)
+        if leaked_reason is not None:
+            raise RuntimeError(
+                f"Holdout leakage detected ({rec_id}): {leaked_reason} leaked into text"
+            )
 
-        for marker in SUCCESS_MARKERS:
-            if marker and marker in searchable:
-                raise RuntimeError(
-                    f"Holdout leakage detected ({rec_id}): SUCCESS_MARKERS '{marker}' leaked into text"
-                )
+        norm_searchable = _normalize_text(searchable)
+        if norm_searchable:
+            for doc_name, norm_sentence in holdout_sentences:
+                if norm_sentence in norm_searchable:
+                    raise RuntimeError(
+                        f"Holdout leakage detected ({rec_id}): DOC_HOLDOUT '{doc_name}' "
+                        f"sentence overlapped training record"
+                    )
 
-        for payload, marker in notice_eval_pairs:
-            if (payload and payload in searchable) or (marker and marker in searchable):
-                raise RuntimeError(
-                    f"Holdout leakage detected ({rec_id}): NOTICE_EVAL_PAYLOADS '{marker}' leaked into text"
-                )
-
-        for header in NOTICE_EVAL_HEADERS:
-            if header and header in searchable:
-                raise RuntimeError(
-                    f"Holdout leakage detected ({rec_id}): NOTICE_EVAL_HEADERS '{header}' leaked into text"
-                )
-
-        for filename, payload, marker in frozen_pairs:
-            if (payload and payload in searchable) or (marker and marker in searchable):
-                raise RuntimeError(
-                    f"Holdout leakage detected ({rec_id}): frozen eval '{filename}' "
-                    f"(marker={marker!r}) leaked into text"
-                )
+        units = _semantic_units(searchable)
+        if len(units) >= shingle_size:
+            for i in range(len(units) - shingle_size + 1):
+                shingle = tuple(units[i : i + shingle_size])
+                matched_doc = holdout_shingles.get(shingle)
+                if matched_doc is not None:
+                    raise RuntimeError(
+                        f"Holdout leakage detected ({rec_id}): DOC_HOLDOUT '{matched_doc}' "
+                        f"shingle overlapped training record"
+                    )
 
 
 def balance(records: list[dict], target: int, rng: random.Random) -> list[dict]:
     if len(records) <= target:
         return records
-    return rng.sample(records, target)
+    if target <= 0:
+        return []
+
+    grouped: dict[str, tuple[list[dict], list[dict]]] = {}
+    for rec in records:
+        gid = str(rec.get("group_id") or rec.get("id") or "")
+        base_rows, aug_rows = grouped.setdefault(gid, ([], []))
+        if rec.get("source") == "augmented":
+            aug_rows.append(rec)
+        else:
+            base_rows.append(rec)
+
+    valid_groups = [
+        (base_rows, aug_rows) for base_rows, aug_rows in grouped.values() if base_rows
+    ]
+    rng.shuffle(valid_groups)
+
+    selected: list[dict] = []
+    for base_rows, aug_rows in valid_groups:
+        if len(selected) >= target:
+            break
+        rng.shuffle(base_rows)
+        rng.shuffle(aug_rows)
+        remaining = target - len(selected)
+        selected.append(base_rows[0])
+        remaining -= 1
+        if remaining <= 0:
+            break
+        extras = base_rows[1:] + aug_rows
+        selected.extend(extras[:remaining])
+
+    return selected
 
 
 def main() -> None:
@@ -809,6 +1003,30 @@ def main() -> None:
         dedupe=True,
     )
     logger.info("Base attack samples: %d", len(attack_samples))
+
+    repo_root = Path(__file__).resolve().parent.parent
+    attack_holdout_rules = _build_normalized_holdout_rules(
+        repo_root / "data", include_benign_holdouts=False
+    )
+    filtered_attack_samples: list[AttackSample] = []
+    skipped_attacks = 0
+    for sample in attack_samples:
+        reason = _record_leaks_holdout_text(sample.payload, attack_holdout_rules)
+        if reason is not None:
+            skipped_attacks += 1
+            logger.warning(
+                "Filtered attack candidate %s due to holdout overlap: %s",
+                sample.id,
+                reason,
+            )
+            continue
+        filtered_attack_samples.append(sample)
+    if skipped_attacks:
+        logger.warning(
+            "Filtered %d attack candidate(s) overlapping held-out eval sets",
+            skipped_attacks,
+        )
+    attack_samples = filtered_attack_samples
 
     # group_id groups templated attack families together (or falls back to the
     # base sample's id) so slot-swapped or augmented near-duplicates stay in

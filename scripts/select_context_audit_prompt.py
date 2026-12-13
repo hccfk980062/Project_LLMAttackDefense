@@ -69,8 +69,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from dotenv import load_dotenv
 
-load_dotenv()
-
 from langchain_core.documents import Document
 from langchain_openai import ChatOpenAI
 
@@ -466,6 +464,7 @@ def load_cases(case_set: str) -> list[dict]:
 
 
 def main() -> None:
+    load_dotenv()
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )

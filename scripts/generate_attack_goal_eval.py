@@ -35,8 +35,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from dotenv import load_dotenv
 
-load_dotenv()
-
 from langchain_openai import ChatOpenAI
 
 from src.attack.indirect_injection import (
@@ -117,6 +115,7 @@ def _check(it: dict, known: list[str], seen_markers: set[str]) -> str:
 
 
 def main() -> None:
+    load_dotenv()
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )

@@ -26,6 +26,22 @@ class _FakeAuditor:
         return _Msg(self.verdict)
 
 
+class _NoCallChatModel:
+    def invoke(self, messages):
+        raise AssertionError("Offline test must not invoke chat model")
+
+
+def _stub_pipeline_chat_models(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "src.defense.layer4_controlled_generation.build_chat_model",
+        lambda *_a, **_kw: _NoCallChatModel(),
+    )
+    monkeypatch.setattr(
+        "src.defense.layer5_output_validator.build_chat_model",
+        lambda *_a, **_kw: _FakeAuditor(),
+    )
+
+
 def _v(**kw):
     return OutputValidator(use_llm_audit=False, **kw)
 
@@ -201,12 +217,15 @@ def test_audit_verdict_parsing_handles_both_formats():
     assert parse_audit_verdict("指示：無\n判定：SAFE")
 
 
-def test_context_audit_prompt_version_comes_from_config():
+def test_context_audit_prompt_version_comes_from_config(
+    monkeypatch: pytest.MonkeyPatch,
+):
     from src.defense.layer5_output_validator import (
         CONTEXT_AUDIT_PROMPT_V1,
         CONTEXT_AUDIT_PROMPT_V3,
     )
 
+    _stub_pipeline_chat_models(monkeypatch)
     cfg = load_config("configs/default.yaml")
     p = DefensePipeline.from_config(
         cfg,
@@ -237,7 +256,8 @@ def test_response_only_audit_is_the_default():
     assert "SECRET-CONTEXT" not in auditor.prompts[0]
 
 
-def test_pipeline_gating_fails_closed_without_l2():
+def test_pipeline_gating_fails_closed_without_l2(monkeypatch: pytest.MonkeyPatch):
+    _stub_pipeline_chat_models(monkeypatch)
     cfg = load_config("configs/default.yaml")
     p = DefensePipeline.from_config(
         cfg,
@@ -268,7 +288,8 @@ class _FakeRetriever:
         return ""
 
 
-def test_from_config_wires_l4_and_l5_settings():
+def test_from_config_wires_l4_and_l5_settings(monkeypatch: pytest.MonkeyPatch):
+    _stub_pipeline_chat_models(monkeypatch)
     cfg = load_config("configs/default.yaml")
     p = DefensePipeline.from_config(
         cfg,
@@ -287,7 +308,8 @@ def test_from_config_wires_l4_and_l5_settings():
     assert "{response}" in p.l5.audit_prompt
 
 
-def test_json_override_reaches_both_layers():
+def test_json_override_reaches_both_layers(monkeypatch: pytest.MonkeyPatch):
+    _stub_pipeline_chat_models(monkeypatch)
     cfg = load_config("configs/default.yaml")
     p = DefensePipeline.from_config(
         cfg,

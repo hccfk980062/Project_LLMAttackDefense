@@ -26,8 +26,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from dotenv import load_dotenv
 
-load_dotenv()
-
 from langchain_openai import ChatOpenAI
 
 from experiment_utils import (
@@ -60,6 +58,7 @@ def run_rag_query(retriever, query: str, llm) -> str:
 
 
 def main() -> None:
+    load_dotenv()
     default_cfg, attack_cfg, _ = load_all_configs()
 
     parser = argparse.ArgumentParser()

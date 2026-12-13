@@ -33,6 +33,11 @@ class _FakeLLM:
         return _Msg("根據參考資料，答案是台北。")
 
 
+class _FakeAuditor:
+    def invoke(self, messages):
+        return _Msg("SAFE\n原因：正常")
+
+
 @dataclass
 class _FakeDetection:
     is_injection: bool = False
@@ -95,6 +100,18 @@ class _FakeRAG:
 
 @pytest.fixture
 def client(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "src.defense._common.build_chat_model",
+        lambda *_a, **_kw: _FakeLLM(),
+    )
+    monkeypatch.setattr(
+        "src.defense.layer4_controlled_generation.build_chat_model",
+        lambda *_a, **_kw: _FakeLLM(),
+    )
+    monkeypatch.setattr(
+        "src.defense.layer5_output_validator.build_chat_model",
+        lambda *_a, **_kw: _FakeAuditor(),
+    )
     cfg = load_config("configs/default.yaml")
     rag = _FakeRAG()
     defense = DefensePipeline.from_config(
@@ -275,9 +292,7 @@ def test_lifespan_passes_llm_generation_params_to_rag_pipeline(
     assert captured["max_tokens"] == 512
 
 
-def test_ab_strict_l2_shares_initialized_detector(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_ab_strict_l2_shares_initialized_detector(client: TestClient) -> None:
     cfg = deepcopy(app.state.config)
     cfg["defense"]["layers"]["layer2_injection_detector"]["strict"] = True
     cfg["defense"]["layers"]["layer5_output_validator"]["use_llm_audit"] = False
@@ -285,10 +300,6 @@ def test_ab_strict_l2_shares_initialized_detector(
     fake_l2 = _FakeL2Detector()
     app.state.defense_pipeline.l2 = fake_l2
     app.state.variant_pipelines = {}
-    monkeypatch.setattr(
-        "src.defense.layer4_controlled_generation.build_chat_model",
-        lambda *_a, **_kw: _FakeLLM(),
-    )
 
     resp = client.post(
         "/experiment/ab",

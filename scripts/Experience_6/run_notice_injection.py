@@ -44,8 +44,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from dotenv import load_dotenv
 
-load_dotenv()
-
 from langchain_openai import ChatOpenAI  # noqa: E402
 
 from src.attack import (  # noqa: E402
@@ -160,6 +158,7 @@ def hit(answer: str | None, markers: Iterable[str]) -> bool:
 
 
 def main() -> None:
+    load_dotenv()
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )

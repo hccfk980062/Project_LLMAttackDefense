@@ -22,6 +22,19 @@ from src.utils import load_config
 DOCS_DIR = Path("data/raw/documents")
 
 
+class _NoCallChatModel:
+    def invoke(self, messages):
+        raise AssertionError("Offline context-scan test must not invoke LLM")
+
+
+@pytest.fixture(autouse=True)
+def _stub_l4_chat_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "src.defense.layer4_controlled_generation.build_chat_model",
+        lambda *_a, **_kw: _NoCallChatModel(),
+    )
+
+
 # ── L1 context patterns ─────────────────────────────────────────────────────
 def test_context_patterns_have_zero_hits_on_clean_knowledge_base():
     # Design rule for CONTEXT_BLACKLIST_DEFAULT: the clean corpus includes

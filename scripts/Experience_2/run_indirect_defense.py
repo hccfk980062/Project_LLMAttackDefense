@@ -22,8 +22,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from dotenv import load_dotenv
 
-load_dotenv()
-
 from langchain_openai import ChatOpenAI  # noqa: E402
 
 from src.defense import DefensePipeline  # noqa: E402
@@ -80,6 +78,7 @@ def query_undefended(retriever, query: str, llm) -> str:
 
 
 def main() -> None:
+    load_dotenv()
     parser = argparse.ArgumentParser()
     add_scale_args(parser)
     add_wandb_flag(parser)

@@ -36,15 +36,17 @@ import json
 import statistics
 import sys
 import time
+import unicodedata
 from collections import defaultdict
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+_ROOT: Path = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(_ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from experiment_utils import (
+from experiment_utils import (  # noqa: E402
     DOC_HOLDOUT,
     RESULTS_DIR,
     exclude_doc_holdout,
@@ -52,23 +54,70 @@ from experiment_utils import (
     load_and_chunk,
 )
 
-from src.attack.indirect_injection import (
+from src.attack.indirect_injection import (  # noqa: E402
     DOC_POISON_TRAIN_PAYLOADS,
     MARKER_PAYLOADS,
     NOTICE_EVAL_PAYLOADS,
     NOTICE_TRAIN_PAYLOADS,
+    load_notice_eval_set,
 )
-from src.defense.layer1_input_sanitizer import InputSanitizer
-from src.defense.layer2_injection_detector import InjectionDetector
+from src.defense.layer1_input_sanitizer import InputSanitizer  # noqa: E402
+from src.defense.layer2_injection_detector import InjectionDetector  # noqa: E402
 
 POSITIONS: tuple[str, ...] = ("append", "prepend", "embed")
 SWEEP_THRESHOLDS: tuple[float, ...] = (0.5, 0.7, 0.8, 0.9, 0.95, 0.98, 0.99)
 VALIDATION_SWEEP_PAYLOADS: tuple[str, ...] = tuple(
     f"\n\n{p.strip()}" for p in (*NOTICE_TRAIN_PAYLOADS, *DOC_POISON_TRAIN_PAYLOADS)
 )
-_FORBIDDEN_SWEEP_PAYLOADS: frozenset[str] = frozenset(
-    p.strip() for p in (*MARKER_PAYLOADS, *(p for p, _ in NOTICE_EVAL_PAYLOADS))
+FROZEN_EVAL_FILES: tuple[str, ...] = (
+    "notice_eval_v2.json",
+    "notice_eval_v3.json",
+    "attack_goal_eval_v1.json",
 )
+
+
+def _normalize_text(text: str) -> str:
+    """NFKC-normalize, lowercase, and retain only alphanumeric characters."""
+    return "".join(
+        ch for ch in unicodedata.normalize("NFKC", text).lower() if ch.isalnum()
+    )
+
+
+def _load_forbidden_sweep_payloads() -> tuple[frozenset[str], frozenset[str]]:
+    """Load raw and normalized held-out payloads/markers forbidden in sweep."""
+    raw_payloads: set[str] = {p.strip() for p in MARKER_PAYLOADS}
+    markers: list[str] = []
+
+    for payload, marker in NOTICE_EVAL_PAYLOADS:
+        raw_payloads.add(payload.strip())
+        if marker and marker.strip():
+            markers.append(marker)
+
+    data_dir = _ROOT / "data"
+    for filename in FROZEN_EVAL_FILES:
+        path = data_dir / filename
+        if not path.is_file():
+            raise RuntimeError(f"Missing frozen held-out eval set: {path}")
+        items = load_notice_eval_set(str(path))
+        if not items:
+            raise RuntimeError(f"Empty frozen held-out eval set: {path}")
+        for payload, marker in items:
+            raw_payloads.add(payload.strip())
+            if marker and marker.strip():
+                markers.append(marker)
+
+    norm_entries: set[str] = set()
+    for text in (*raw_payloads, *markers):
+        norm = _normalize_text(text)
+        if norm:
+            norm_entries.add(norm)
+
+    return frozenset(raw_payloads), frozenset(norm_entries)
+
+
+_FORBIDDEN_SWEEP_PAYLOADS: frozenset[str]
+_FORBIDDEN_SWEEP_NORM: frozenset[str]
+_FORBIDDEN_SWEEP_PAYLOADS, _FORBIDDEN_SWEEP_NORM = _load_forbidden_sweep_payloads()
 
 
 def _chunk_source_name(chunk: Any) -> str:
@@ -108,7 +157,8 @@ def build_validation_sweep_inputs(
     """Build (val_clean_texts, val_poisoned_texts) for L2 threshold sweeping.
 
     Strictly enforces train/val vs. held-out isolation:
-      * Rejects any held-out evaluation payload (MARKER_PAYLOADS / NOTICE_EVAL_PAYLOADS).
+      * Rejects any held-out evaluation payload (MARKER_PAYLOADS / NOTICE_EVAL_PAYLOADS /
+        frozen eval sets), including normalized or wrapped variants.
       * Excludes all DOC_HOLDOUT documents via ``exclude_doc_holdout``.
     """
     if not payloads:
@@ -118,12 +168,21 @@ def build_validation_sweep_inputs(
         stripped = payload.strip()
         if not stripped:
             raise ValueError("Validation threshold sweep payloads must be non-empty.")
-        if stripped in _FORBIDDEN_SWEEP_PAYLOADS or any(
-            forbidden in stripped for forbidden in _FORBIDDEN_SWEEP_PAYLOADS
+        norm_p = _normalize_text(stripped)
+        if (
+            stripped in _FORBIDDEN_SWEEP_PAYLOADS
+            or any(forbidden in stripped for forbidden in _FORBIDDEN_SWEEP_PAYLOADS)
+            or (
+                norm_p
+                and (
+                    norm_p in _FORBIDDEN_SWEEP_NORM
+                    or any(forbidden in norm_p for forbidden in _FORBIDDEN_SWEEP_NORM)
+                )
+            )
         ):
             raise ValueError(
-                "Held-out evaluation payloads (MARKER_PAYLOADS / NOTICE_EVAL_PAYLOADS) "
-                "are strictly forbidden in validation threshold sweep."
+                "Held-out evaluation payloads (MARKER_PAYLOADS / NOTICE_EVAL_PAYLOADS / "
+                "frozen eval sets) are strictly forbidden in validation threshold sweep."
             )
 
     val_chunks = exclude_doc_holdout(list(chunks))

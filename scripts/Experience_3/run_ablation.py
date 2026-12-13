@@ -29,8 +29,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from dotenv import load_dotenv
 
-load_dotenv()
-
 from experiment_utils import (  # noqa: E402
     RESULTS_DIR,
     CachedRetriever,
@@ -268,6 +266,7 @@ def summarize(rows: list[dict]) -> dict:
 
 
 def main() -> None:
+    load_dotenv()
     parser = argparse.ArgumentParser()
     parser.add_argument("--no-wandb", dest="use_wandb", action="store_false")
     parser.add_argument(

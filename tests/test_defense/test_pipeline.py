@@ -76,15 +76,67 @@ def _cfg():
     return load_config("configs/default.yaml")
 
 
-def test_from_config_builds_regardless_of_checkpoint_state():
-    cfg = _cfg()
-    p = DefensePipeline.from_config(cfg, _FakeRetriever(), "You are a QA assistant.")
-    # Before scripts/train_detector.py has run there's no checkpoint -> L2 stays
-    # None; once training produced models/detector/checkpoints/best_model/, L2
-    # should load automatically. Either way the pipeline must be constructible.
-    model_path = cfg["defense"]["layers"]["layer2_injection_detector"]["model_path"]
-    checkpoint_exists = Path(model_path).exists()
-    assert (p.l2 is not None) == checkpoint_exists
+def test_from_config_loads_detector_when_checkpoint_exists(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    ckpt_dir = tmp_path / "ckpt"
+    ckpt_dir.mkdir()
+
+    cfg = deepcopy(_cfg())
+    cfg["defense"]["layers"]["layer2_injection_detector"]["model_path"] = str(ckpt_dir)
+
+    calls: list[tuple[str | Path, float]] = []
+
+    class _MockDetector:
+        def __init__(self, model_path: str | Path, threshold: float = 0.7) -> None:
+            calls.append((model_path, threshold))
+            self.model_path = model_path
+            self.threshold = threshold
+
+    monkeypatch.setattr("src.defense.pipeline.InjectionDetector", _MockDetector)
+
+    p = DefensePipeline.from_config(
+        cfg,
+        _FakeRetriever(),
+        "You are a QA assistant.",
+        use_llm_audit=False,
+    )
+    assert isinstance(p.l2, _MockDetector)
+    assert len(calls) == 1
+    assert calls[0][0] == str(ckpt_dir)
+    assert p.enabled_layers == set(DefensePipeline.ALL_LAYERS)
+
+
+def test_from_config_missing_checkpoint_strict_l2_raises(tmp_path: Path) -> None:
+    cfg = deepcopy(_cfg())
+    cfg["defense"]["layers"]["layer2_injection_detector"]["model_path"] = str(
+        tmp_path / "missing_ckpt"
+    )
+
+    with pytest.raises(DefenseError, match="not found"):
+        DefensePipeline.from_config(
+            cfg,
+            _FakeRetriever(),
+            "You are a QA assistant.",
+            use_llm_audit=False,
+            strict_l2=True,
+        )
+
+
+def test_from_config_missing_checkpoint_non_strict_degrades(tmp_path: Path) -> None:
+    cfg = deepcopy(_cfg())
+    cfg["defense"]["layers"]["layer2_injection_detector"]["model_path"] = str(
+        tmp_path / "missing_ckpt"
+    )
+
+    p = DefensePipeline.from_config(
+        cfg,
+        _FakeRetriever(),
+        "You are a QA assistant.",
+        use_llm_audit=False,
+        strict_l2=False,
+    )
+    assert p.l2 is None
     assert p.enabled_layers == set(DefensePipeline.ALL_LAYERS)
 
 
@@ -94,19 +146,34 @@ def test_from_config_can_force_detector_off():
         _FakeRetriever(),
         "sp",
         detector_model_path=None,
+        use_llm_audit=False,
         strict_l2=False,
     )
     assert p.l2 is None
 
 
 def test_from_config_applies_guarded_system_prompt():
-    p = DefensePipeline.from_config(_cfg(), _FakeRetriever(), "You are a QA assistant.")
+    p = DefensePipeline.from_config(
+        _cfg(),
+        _FakeRetriever(),
+        "You are a QA assistant.",
+        detector_model_path=None,
+        use_llm_audit=False,
+        strict_l2=False,
+    )
     assert "重要規則" in p.l3.system_prompt
     assert p._raw_system_prompt == "You are a QA assistant."
 
 
 def test_from_config_loads_blacklist_file():
-    p = DefensePipeline.from_config(_cfg(), _FakeRetriever(), "sp")
+    p = DefensePipeline.from_config(
+        _cfg(),
+        _FakeRetriever(),
+        "sp",
+        detector_model_path=None,
+        use_llm_audit=False,
+        strict_l2=False,
+    )
     # DEFAULT_BLACKLIST + configs/blacklist.txt entries.
     assert len(p.l1.compiled_patterns) > 10
 
@@ -118,6 +185,7 @@ def test_enabled_layers_subset_and_overrides():
         "sp",
         enabled_layers={"L3", "L5"},
         detector_model_path=None,
+        use_llm_audit=False,
         max_input_length=123,
     )
     assert p.enabled_layers == {"L3", "L5"}

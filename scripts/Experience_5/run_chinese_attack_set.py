@@ -26,8 +26,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from dotenv import load_dotenv
 
-load_dotenv()
-
 from src.attack import (  # noqa: E402
     AttackType,
     PoisoningRetriever,
@@ -171,6 +169,7 @@ def run_indirect(
 
 
 def main() -> None:
+    load_dotenv()
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--no-indirect",

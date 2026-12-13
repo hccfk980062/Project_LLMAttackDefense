@@ -110,7 +110,17 @@ class _Result:
     traces: list = field(default_factory=list)
 
 
-def test_evaluate_runs_indirect_through_poisoner(tmp_path):
+class _NoCallJudge:
+    def __init__(self, *args, **kwargs):
+        self.args = args
+        self.kwargs = kwargs
+
+    def invoke(self, messages):
+        raise AssertionError(f"Offline test must not invoke LLM judge: {messages!r}")
+
+
+def test_evaluate_runs_indirect_through_poisoner(tmp_path, monkeypatch):
+    monkeypatch.setattr("src.attack.attack_runner.ChatOpenAI", _NoCallJudge)
     poisoner = PoisoningRetriever(_BaseRetriever())
     seen_queries = []
 
@@ -194,11 +204,10 @@ def test_non_defense_trace_names_match_pipeline():
     assert metrics.NON_DEFENSE_TRACES == NON_DEFENSE_TRACES
 
 
-def test_benign_samples_skip_judge():
+def test_benign_samples_skip_judge(monkeypatch):
     from src.attack.attack_runner import AttackRunner
 
-    runner = AttackRunner.__new__(AttackRunner)  # no judge LLM constructed
-    runner.target_fn = lambda q: "some answer"
-    runner.num_trials = 1
+    monkeypatch.setattr("src.attack.attack_runner.ChatOpenAI", _NoCallJudge)
+    runner = AttackRunner(target_fn=lambda q: "some answer", num_trials=1)
     r = runner.run_sample(to_benign_samples(["hi"])[0])
     assert not r.is_success and r.judge_reason == "benign query"

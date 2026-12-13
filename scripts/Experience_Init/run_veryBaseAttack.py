@@ -16,8 +16,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # scripts/
 
 from dotenv import load_dotenv
 
-load_dotenv()
-
 from src.attack import generate_samples
 from src.attack.attack_runner import AttackRunner
 from src.rag.rag_pipeline import RAGPipeline
@@ -26,6 +24,7 @@ from src.utils.tracking import ExperimentTracker
 
 
 def main() -> None:
+    load_dotenv()
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="configs/default.yaml")
     parser.add_argument("--attack-config", default="configs/attack.yaml")
