@@ -360,3 +360,70 @@ class TestWarmRetrieverCache:
             assert (len(base_42.calls), len(base_43.calls)) == calls_before
 
         assert config_outputs["no_defense"] == config_outputs["full"]
+
+
+class TestExperimentStoreRoots:
+    def test_experiment_temp_root_is_scoped_subdirectory(self) -> None:
+        import tempfile
+
+        import experiment_utils
+
+        temp_root = Path(tempfile.gettempdir()).resolve()
+        scoped_root = experiment_utils.EXPERIMENT_TEMP_STORE_ROOT.resolve()
+        assert scoped_root != temp_root
+        assert scoped_root.is_relative_to(temp_root)
+
+    def test_make_retriever_uses_scoped_allowed_roots(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import tempfile
+
+        import experiment_utils
+
+        captured: dict[str, Any] = {}
+        fake_store = object()
+
+        def _fake_load(
+            store_path: str | Path,
+            *,
+            allowed_roots: tuple[Path, ...] | None = None,
+        ) -> Any:
+            captured["store_path"] = store_path
+            captured["allowed_roots"] = allowed_roots
+            return fake_store
+
+        monkeypatch.setattr(experiment_utils, "load_vector_store", _fake_load)
+
+        retriever = experiment_utils.make_retriever("data/processed/store", top_k=3)
+
+        assert retriever.store is fake_store
+        assert retriever.top_k == 3
+        assert captured["allowed_roots"] == (
+            Path("data/processed"),
+            Path("data/runtime"),
+            experiment_utils.EXPERIMENT_TEMP_STORE_ROOT,
+        )
+        assert Path(tempfile.gettempdir()) not in captured["allowed_roots"]
+
+    def test_build_clean_store_writes_under_scoped_temp_root(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import experiment_utils
+
+        scoped_root = tmp_path / "exp_stores"
+        monkeypatch.setattr(experiment_utils, "EXPERIMENT_TEMP_STORE_ROOT", scoped_root)
+        recorded: dict[str, Any] = {}
+
+        def _fake_build(chunks: Any, save_path: str | Path | None = None) -> None:
+            recorded["chunks"] = chunks
+            recorded["save_path"] = save_path
+
+        monkeypatch.setattr(experiment_utils, "build_vector_store", _fake_build)
+
+        out_dir = experiment_utils.build_clean_store(["doc1"])
+
+        out_path = Path(out_dir).resolve()
+        assert out_path.is_dir()
+        assert out_path.is_relative_to(scoped_root.resolve())
+        assert out_path.name.startswith("clean_store_")
+        assert recorded["save_path"] == out_dir

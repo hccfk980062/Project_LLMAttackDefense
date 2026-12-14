@@ -362,9 +362,12 @@ def test_reset_documents_clears_uploads_and_restores_clean_store(
     def _fake_load_vector_store(
         store_path: str | Path,
         embedding_model: str = "text-embedding-3-small",
+        *,
+        allowed_roots: object = None,
     ) -> _FakeStore:
         captured["store_path"] = Path(store_path)
         captured["embedding_model"] = embedding_model
+        captured["allowed_roots"] = allowed_roots
         return clean_store
 
     monkeypatch.setattr(
@@ -388,6 +391,7 @@ def test_reset_documents_clears_uploads_and_restores_clean_store(
     assert captured["embedding_model"] == app.state.config["rag"].get(
         "embedding_model", "text-embedding-3-small"
     )
+    assert captured["allowed_roots"] == (runtime_dir,)
     assert not (runtime_dir / "stale.tmp").exists()
     assert (runtime_dir / "index.faiss").read_bytes() == b"baseline-faiss-bytes"
     assert (runtime_dir / "index.pkl").read_bytes() == b"baseline-pkl-bytes"

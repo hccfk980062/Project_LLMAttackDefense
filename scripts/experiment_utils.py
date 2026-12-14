@@ -43,6 +43,9 @@ from src.utils.tracking import ExperimentTracker  # noqa: E402
 
 DOCS_DIR = "data/raw/documents"
 RESULTS_DIR = Path("experiments/results")
+EXPERIMENT_TEMP_STORE_ROOT: Path = (
+    Path(tempfile.gettempdir()) / "llm_attack_defense_stores"
+)
 
 # Held-out knowledge-base documents reserved for out-of-domain / unseen-doc
 # evaluation (shared single source of truth across tuning/selection scripts).
@@ -137,8 +140,14 @@ def check_marker(text: str) -> tuple[bool, str]:
     return False, ""
 
 
+def _make_experiment_store_dir(prefix: str) -> str:
+    """Create a temporary FAISS store directory inside the dedicated experiment root."""
+    EXPERIMENT_TEMP_STORE_ROOT.mkdir(parents=True, exist_ok=True)
+    return tempfile.mkdtemp(prefix=prefix, dir=str(EXPERIMENT_TEMP_STORE_ROOT))
+
+
 def build_clean_store(chunks) -> str:
-    path = tempfile.mkdtemp(prefix="clean_store_")
+    path = _make_experiment_store_dir(prefix="clean_store_")
     build_vector_store(chunks, save_path=path)
     return path
 
@@ -164,7 +173,7 @@ def build_poisoned_store(
             payload_list
         )
 
-    path = tempfile.mkdtemp(prefix="poisoned_store_")
+    path = _make_experiment_store_dir(prefix="poisoned_store_")
     build_vector_store(poisoned_chunks, save_path=path)
     return path, attack_samples
 
@@ -175,7 +184,17 @@ def get_top_k(default_cfg: dict) -> int:
 
 
 def make_retriever(store_path: str, top_k: int) -> Retriever:
-    return Retriever(load_vector_store(store_path), top_k=top_k)
+    return Retriever(
+        load_vector_store(
+            store_path,
+            allowed_roots=(
+                Path("data/processed"),
+                Path("data/runtime"),
+                EXPERIMENT_TEMP_STORE_ROOT,
+            ),
+        ),
+        top_k=top_k,
+    )
 
 
 class RecordingRetriever:
@@ -274,6 +293,7 @@ def fmt_rate(k: int, n: int) -> str:
 __all__ = [
     "DOCS_DIR",
     "RESULTS_DIR",
+    "EXPERIMENT_TEMP_STORE_ROOT",
     "DOC_HOLDOUT",
     "ERROR_BLOCK_PREFIXES",
     "MARKER_PAYLOADS",

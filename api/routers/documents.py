@@ -302,7 +302,9 @@ async def reset_documents(request: Request) -> DocumentResetResponse:
             clear_directory(UPLOAD_DIR)
             prepare_runtime_store(baseline_store_path, runtime_store_path)
             fresh_store = load_vector_store(
-                runtime_store_path, embedding_model=embedding_model
+                runtime_store_path,
+                embedding_model=embedding_model,
+                allowed_roots=(runtime_store_path,),
             )
             rag.retriever.store = fresh_store
             defense = getattr(request.app.state, "defense_pipeline", None)
