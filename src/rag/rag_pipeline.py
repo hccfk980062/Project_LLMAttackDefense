@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, List
 
 from langchain_anthropic import ChatAnthropic
@@ -29,15 +31,20 @@ class RAGResponse:
 class RAGPipeline:
     def __init__(
         self,
-        store_path: str,
+        store_path: str | Path,
         llm_provider: str = "openai",
         llm_model: str = "gpt-4o-mini",
         temperature: float = 0.0,
         top_k: int = 5,
         embedding_model: str = "text-embedding-3-small",
         max_tokens: int | None = None,
+        allowed_roots: Sequence[str | Path] | None = None,
     ) -> None:
-        store = load_vector_store(store_path, embedding_model)
+        store = load_vector_store(
+            store_path,
+            embedding_model,
+            allowed_roots=allowed_roots,
+        )
         self.retriever = Retriever(store, top_k=top_k)
         self.llm = self._build_llm(
             llm_provider, llm_model, temperature, max_tokens=max_tokens

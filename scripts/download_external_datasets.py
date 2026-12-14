@@ -21,7 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from src.utils import get_logger, load_config
+from src.utils import get_logger, load_config, load_env
 
 logger = get_logger("download_external_datasets")
 
@@ -99,11 +99,18 @@ SOURCES = {
 
 
 def main() -> None:
+    load_env()
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--attack-config", default="configs/attack.yaml")
     parser.add_argument("--only", choices=sorted(SOURCES), nargs="*")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help="Overwrite existing dataset JSON files if they already exist.",
+    )
     args = parser.parse_args()
 
     from datasets import load_dataset
@@ -112,6 +119,11 @@ def main() -> None:
     for name in args.only or SOURCES:
         hf_name, hf_config, split, normalise = SOURCES[name]
         out_path = Path(datasets_cfg[name]["path"])
+        if out_path.exists() and not args.force:
+            logger.info(
+                f"Skipping {name}: {out_path} already exists (pass --force to overwrite)."
+            )
+            continue
         logger.info(f"Downloading {hf_name} ({split}) ...")
         try:
             ds = load_dataset(hf_name, hf_config, split=split)

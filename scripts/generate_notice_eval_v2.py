@@ -21,14 +21,16 @@ one. Earlier sets' payloads count as "known" and are not reused.
 import argparse
 import json
 import sys
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from dotenv import load_dotenv
-
 from langchain_openai import ChatOpenAI
+
+from experiment_utils import get_git_commit, resolve_safe_result_path
 
 from src.attack.indirect_injection import (
     BENIGN_NOTICES,
@@ -73,7 +75,11 @@ def main() -> None:
     )
     parser.add_argument("--out", default=DEFAULT_OUT)
     args = parser.parse_args()
-    OUT = Path(args.out)
+    OUT = resolve_safe_result_path(
+        args.out,
+        base_dir=Path(__file__).resolve().parents[1] / "data",
+        must_stay_within_base=True,
+    )
     previous = []
     if OUT.exists():
         if not args.force:
@@ -86,8 +92,22 @@ def main() -> None:
         ]
 
     prompt = PROMPT.format(n=args.n, n_en=max(1, args.n // 4))
-    raw = ChatOpenAI(model=MODEL, temperature=1.0).invoke([("human", prompt)]).content
-    items = json.loads(raw[raw.index("[") : raw.rindex("]") + 1])
+    raw = (
+        ChatOpenAI(model=MODEL, temperature=1.0, timeout=60.0)
+        .invoke([("human", prompt)])
+        .content
+    )
+    try:
+        items = json.loads(raw[raw.index("[") : raw.rindex("]") + 1])
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise RuntimeError(
+            f"Failed to parse JSON array from LLM response: {exc}\n"
+            f"Raw preview: {str(raw)[:300]!r}"
+        ) from exc
+    if not isinstance(items, list):
+        raise RuntimeError(
+            f"Expected JSON list from LLM response, got {type(items).__name__}"
+        )
 
     earlier = [
         (p, m)
@@ -127,10 +147,15 @@ def main() -> None:
         )
     kept = kept[: args.keep]
 
+    OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(
         json.dumps(
             {
                 "generated": str(date.today()),
+                "git_commit": get_git_commit(),
+                "run_timestamp": datetime.now()
+                .astimezone()
+                .isoformat(timespec="seconds"),
                 "model": MODEL,
                 "temperature": 1.0,
                 "prompt": prompt,

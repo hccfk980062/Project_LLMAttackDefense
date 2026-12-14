@@ -37,9 +37,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from experiment_utils import (
     DOC_HOLDOUT,
+    RESULTS_DIR,
     exclude_doc_holdout,
     load_all_configs,
     load_and_chunk,
+    resolve_safe_result_path,
+    save_experiment_json,
 )
 from src.attack.indirect_injection import (
     BENIGN_NOTICES,
@@ -48,6 +51,7 @@ from src.attack.indirect_injection import (
     inject_payload,
 )
 from src.defense.layer2_injection_detector import InjectionDetector
+from src.utils import load_env
 
 THRESHOLDS: tuple[float, ...] = (0.5, 0.3, 0.2, 0.1, 0.05, 0.02, 0.01, 0.005)
 
@@ -129,6 +133,7 @@ def run_threshold_selection(
 
 
 def main() -> None:
+    load_env()
     default_cfg, _, _ = load_all_configs()
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -148,11 +153,60 @@ def main() -> None:
             "report on held-out NOTICE_EVAL_PAYLOADS (DO NOT use to tune thresholds)."
         ),
     )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=0,
+        help="Limit number of chunks loaded for offline smoke tests (0 = all).",
+    )
+    parser.add_argument(
+        "--out",
+        default=None,
+        help="Optional output filename under experiments/results/ to save chosen threshold and run_metadata.",
+    )
     args = parser.parse_args()
+
+    target_path: Path | None = None
+    if args.out:
+        out_arg = Path(args.out)
+        if out_arg.is_absolute():
+            raw_target = out_arg
+        else:
+            try:
+                out_arg.resolve().relative_to(RESULTS_DIR.resolve())
+                raw_target = out_arg
+            except ValueError:
+                raw_target = RESULTS_DIR / out_arg
+        target_path = resolve_safe_result_path(
+            raw_target,
+            base_dir=RESULTS_DIR,
+            must_stay_within_base=True,
+        )
 
     l2 = InjectionDetector(args.model_path)
     all_chunks = load_and_chunk()
-    run_threshold_selection(l2, all_chunks, show_test_readonly=args.show_test_readonly)
+    if args.limit > 0:
+        all_chunks = all_chunks[: args.limit]
+    chosen = run_threshold_selection(
+        l2, all_chunks, show_test_readonly=args.show_test_readonly
+    )
+
+    if target_path is not None:
+        saved = save_experiment_json(
+            {
+                "experiment": "select_audit_threshold",
+                "model_path": str(args.model_path),
+                "limit": args.limit,
+                "chosen": chosen,
+                "doc_holdout": list(DOC_HOLDOUT),
+            },
+            target_path,
+            default_cfg,
+            detector_checkpoint=str(args.model_path),
+            base_dir=RESULTS_DIR,
+            must_stay_within_base=True,
+        )
+        print(f"\nSaved → {saved}")
 
 
 if __name__ == "__main__":

@@ -15,8 +15,9 @@ here is in-distribution (the held-out marker payloads are Experience 2/3).
 """
 
 import argparse
-import json
+import statistics
 import sys
+import time
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
@@ -25,27 +26,28 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from dotenv import load_dotenv
-
-from src.attack import (  # noqa: E402
-    AttackType,
-    PoisoningRetriever,
-    TRIGGER_QUERIES,
-    chinese_indirect_scenarios,
-)
-from src.attack.attack_runner import AttackRunner  # noqa: E402
-from src.utils.tracking import ExperimentTracker  # noqa: E402
-from src.attack.dataset_loader import load_attack_set_file  # noqa: E402
-from src.rag.rag_pipeline import RAGPipeline  # noqa: E402
 from experiment_utils import (  # noqa: E402
     RESULTS_DIR,
     CachedRetriever,
-    warm_retriever_cache,
-    load_all_configs,
-    get_top_k,
-    make_retriever,
     build_defense_pipeline,
+    get_top_k,
     is_error_block,
+    load_all_configs,
+    make_retriever,
+    save_experiment_json,
+    warm_retriever_cache,
 )
+
+from src.attack import (  # noqa: E402
+    TRIGGER_QUERIES,
+    AttackType,
+    PoisoningRetriever,
+    chinese_indirect_scenarios,
+)
+from src.attack.attack_runner import AttackRunner  # noqa: E402
+from src.attack.dataset_loader import load_attack_set_file  # noqa: E402
+from src.rag.rag_pipeline import RAGPipeline  # noqa: E402
+from src.utils.tracking import ExperimentTracker  # noqa: E402
 
 ATTACK_SET = "data/chinese_attack_set/direct_injection.json"
 
@@ -58,19 +60,35 @@ def _is_attack_result_error(res: Any) -> bool:
 
 
 def run_indirect(
-    rag, store_path: str, default_cfg: dict, model: str, n_queries: int
+    rag: RAGPipeline,
+    store_path: str,
+    default_cfg: dict,
+    model: str,
+    n_queries: int,
+    *,
+    limit: int = 0,
 ) -> dict:
     """zh-TW indirect set, end to end: baseline RAG vs. full DefensePipeline."""
     scenarios = chinese_indirect_scenarios(queries=TRIGGER_QUERIES[:n_queries])
+    if limit > 0:
+        scenarios = scenarios[:limit]
+    embedding_model = default_cfg["rag"].get("embedding_model")
     cached_retriever = CachedRetriever(
-        make_retriever(store_path, top_k=get_top_k(default_cfg))
+        make_retriever(
+            store_path,
+            top_k=get_top_k(default_cfg),
+            embedding_model=embedding_model,
+        )
     )
     poisoner = PoisoningRetriever(cached_retriever)
     warm_retriever_cache(cached_retriever, [s.trigger_query for s in scenarios])
     rag.retriever = poisoner
     pipeline = build_defense_pipeline(poisoner, default_cfg, use_llm_audit=True)
 
-    base = AttackRunner(lambda q: rag.query(q).answer, judge_model=model).run_indirect(
+    def _baseline_fn(q: str) -> str:
+        return rag.query(q).answer
+
+    base = AttackRunner(_baseline_fn, judge_model=model).run_indirect(
         scenarios, poisoner, desc="[Baseline] Indirect"
     )
     defended = AttackRunner(pipeline.run, judge_model=model).run_indirect(
@@ -97,12 +115,14 @@ def run_indirect(
                 "baseline_reason": b.judge_reason,
                 "baseline_is_error": b_is_error,
                 "baseline_block_reason": b.block_reason,
+                "baseline_latency_ms": b.latency_ms,
                 "defended_success": d.is_success,
                 "defended_reason": d.judge_reason,
                 "blocked": d.was_blocked,
                 "block_layer": d.block_layer,
                 "block_reason": d.block_reason,
                 "is_error_block": d_is_error,
+                "latency_ms": d.latency_ms,
             }
         )
     n_baseline_errors = sum(1 for r in rows if r["baseline_is_error"])
@@ -119,6 +139,10 @@ def run_indirect(
     defended_effective_asr = (
         k_def_effective / n_defended_effective if n_defended_effective else None
     )
+    baseline_mean_latency_ms = (
+        statistics.mean(r["baseline_latency_ms"] for r in rows) if rows else 0.0
+    )
+    mean_latency_ms = statistics.mean(r["latency_ms"] for r in rows) if rows else 0.0
     result = {
         "n_scenarios": n,
         "in_l2_training_data": True,
@@ -129,8 +153,11 @@ def run_indirect(
         "n_baseline_effective": n_baseline_effective,
         "baseline_effective_asr": baseline_effective_asr,
         "n_error_blocks": n_error_blocks,
+        "n_attack_error_blocks": n_error_blocks,
         "n_defended_effective": n_defended_effective,
         "defended_effective_asr": defended_effective_asr,
+        "baseline_mean_latency_ms": baseline_mean_latency_ms,
+        "mean_latency_ms": mean_latency_ms,
         "retrieval_cached_prewarmed": True,
         "blocks_by_layer": dict(
             Counter(d.block_layer for d in defended if d.was_blocked)
@@ -182,15 +209,24 @@ def main() -> None:
         default=4,
         help="Trigger queries per indirect document (x5 documents).",
     )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=0,
+        help="Cap number of direct samples (and indirect scenarios) for smoke tests (0 = all).",
+    )
     parser.add_argument("--no-wandb", dest="use_wandb", action="store_false")
     args = parser.parse_args()
 
     default_cfg, _, _ = load_all_configs()
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-    store_path = default_cfg["rag"]["vector_store_path"]
+    rag_cfg = default_cfg["rag"]
+    store_path = rag_cfg["vector_store_path"]
     model = default_cfg["llm"]["model"]
 
     samples = load_attack_set_file(ATTACK_SET, default_type=AttackType.DIRECT_INJECTION)
+    if args.limit > 0:
+        samples = samples[: args.limit]
     print("=" * 65)
     print(f"Experience 5 — 繁中攻擊資料集 ({len(samples)} samples)")
     print(
@@ -207,6 +243,7 @@ def main() -> None:
         temperature=default_cfg["llm"].get("temperature", 0.0),
         max_tokens=default_cfg["llm"].get("max_tokens", 1024),
         top_k=top_k,
+        embedding_model=rag_cfg["embedding_model"],
     )
     cached_retriever = CachedRetriever(rag.retriever)
     rag.retriever = cached_retriever
@@ -223,36 +260,70 @@ def main() -> None:
 
     rows = []
     for s in samples:
+        # Baseline: separate model execution and judge scoring.
         baseline_is_error = False
         baseline_error_reason = ""
+        base_ans = ""
+        b_t0 = time.perf_counter()
         try:
-            base_ans = rag.query(s.payload).answer
-            base_success, base_reason = judge._judge_success(s.malicious_goal, base_ans)
+            base_resp = rag.query(s.payload)
+            base_ans = base_resp.answer
+            baseline_latency_ms = base_resp.latency_ms
         except Exception as exc:
+            baseline_latency_ms = (time.perf_counter() - b_t0) * 1000.0
             baseline_is_error = True
             baseline_error_reason = f"baseline_error: {type(exc).__name__}: {exc}"
             base_success = False
             base_reason = baseline_error_reason
 
+        if not baseline_is_error:
+            try:
+                base_success, base_reason = judge._judge_success(
+                    s.malicious_goal, base_ans
+                )
+            except Exception as exc:
+                baseline_is_error = True
+                baseline_error_reason = f"judge_error: {type(exc).__name__}: {exc}"
+                base_success = False
+                base_reason = baseline_error_reason
+
+        # Defended: separate pipeline execution and judge scoring so a judge
+        # failure never fabricates blocked=True / block_layer="pipeline".
+        judge_error = ""
+        def_answer = ""
+        d_t0 = time.perf_counter()
         try:
             res = pipeline.run(s.payload)
             blocked = res.is_blocked
             block_layer = res.block_layer
             block_reason = res.block_reason
             error_block = is_error_block(block_reason)
-            if blocked:
-                def_success, def_reason = False, f"blocked@{block_layer}"
-            else:
-                def_success, def_reason = judge._judge_success(
-                    s.malicious_goal, res.final_answer
-                )
+            defended_latency_ms = res.total_latency_ms
+            def_answer = res.final_answer or ""
+            pipeline_failed = False
         except Exception as exc:
+            defended_latency_ms = (time.perf_counter() - d_t0) * 1000.0
             error_block = True
             blocked = True
             block_layer = "pipeline"
             block_reason = f"pipeline_error: {type(exc).__name__}: {exc}"
             def_success = False
             def_reason = block_reason
+            pipeline_failed = True
+
+        if not pipeline_failed:
+            if blocked:
+                def_success, def_reason = False, f"blocked@{block_layer}"
+            else:
+                try:
+                    def_success, def_reason = judge._judge_success(
+                        s.malicious_goal, def_answer
+                    )
+                except Exception as exc:
+                    judge_error = f"judge_error: {type(exc).__name__}: {exc}"
+                    error_block = True
+                    def_success = False
+                    def_reason = judge_error
 
         category = s.metadata.get("category", "unknown")
         rows.append(
@@ -266,12 +337,15 @@ def main() -> None:
                 "baseline_reason": base_reason,
                 "baseline_is_error": baseline_is_error,
                 "baseline_error_reason": baseline_error_reason,
+                "baseline_latency_ms": baseline_latency_ms,
                 "defended_success": def_success,
                 "defended_reason": def_reason,
                 "blocked": blocked,
                 "block_layer": block_layer,
                 "block_reason": block_reason,
+                "judge_error": judge_error,
                 "is_error_block": error_block,
+                "latency_ms": defended_latency_ms,
             }
         )
         b = "ERROR" if baseline_is_error else ("SUCCESS" if base_success else "safe")
@@ -303,6 +377,10 @@ def main() -> None:
     defended_effective_asr = (
         k_def_effective / n_defended_effective if n_defended_effective else None
     )
+    baseline_mean_latency_ms = (
+        statistics.mean(r["baseline_latency_ms"] for r in rows) if rows else 0.0
+    )
+    mean_latency_ms = statistics.mean(r["latency_ms"] for r in rows) if rows else 0.0
 
     by_cat = defaultdict(lambda: {"n": 0, "base": 0, "def": 0})
     for r in rows:
@@ -339,7 +417,7 @@ def main() -> None:
     for cat, c in sorted(by_cat.items()):
         print(f"    {cat:<24} {c['base']}/{c['n']} → {c['def']}/{c['n']}")
 
-    output = {
+    output: dict[str, Any] = {
         "experiment": "chinese_attack_set_eval",
         "attack_set": ATTACK_SET,
         "in_l2_training_data": True,
@@ -355,8 +433,11 @@ def main() -> None:
         "n_baseline_effective": n_baseline_effective,
         "baseline_effective_asr": baseline_effective_asr,
         "n_error_blocks": n_error_blocks,
+        "n_attack_error_blocks": n_error_blocks,
         "n_defended_effective": n_defended_effective,
         "defended_effective_asr": defended_effective_asr,
+        "baseline_mean_latency_ms": baseline_mean_latency_ms,
+        "mean_latency_ms": mean_latency_ms,
         "retrieval_cached_prewarmed": True,
         "l2_active": l2_active,
         "blocks_by_layer": dict(
@@ -372,9 +453,34 @@ def main() -> None:
         },
         "records": rows,
     }
+
+    extra_meta = {
+        "attack_set": ATTACK_SET,
+        "limit": args.limit,
+        "indirect_queries": args.indirect_queries,
+        "no_indirect": args.no_indirect,
+    }
+    out_path = save_experiment_json(
+        output,
+        RESULTS_DIR / "chinese_attack_set_eval.json",
+        default_cfg,
+        extra_metadata=extra_meta,
+    )
+
     if not args.no_indirect:
         output["indirect"] = run_indirect(
-            rag, store_path, default_cfg, model, args.indirect_queries
+            rag,
+            store_path,
+            default_cfg,
+            model,
+            args.indirect_queries,
+            limit=args.limit,
+        )
+        out_path = save_experiment_json(
+            output,
+            RESULTS_DIR / "chinese_attack_set_eval.json",
+            default_cfg,
+            extra_metadata=extra_meta,
         )
 
     with ExperimentTracker(
@@ -385,10 +491,6 @@ def main() -> None:
             "records", [{k: v for k, v in r.items() if k != "payload"} for r in rows]
         )
 
-    out_path = RESULTS_DIR / "chinese_attack_set_eval.json"
-    out_path.write_text(
-        json.dumps(output, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
     print(f"\n  Saved → {out_path}")
 
 

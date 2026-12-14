@@ -5,6 +5,7 @@ import asyncio
 from copy import deepcopy
 from dataclasses import dataclass
 import logging
+import os
 from pathlib import Path
 import threading
 import time
@@ -28,7 +29,7 @@ from src.defense import DefensePipeline
 from src.defense._common import DefenseError
 from src.defense.pipeline import DefenseResult, LayerTrace
 from src.rag.rag_pipeline import RAGResponse
-from src.utils import load_config
+from src.utils import config_utils, load_config
 
 
 @dataclass
@@ -447,6 +448,45 @@ def test_reset_documents_rejects_runtime_store_targeting_baseline(
     assert uploaded.exists()
 
 
+def test_upload_and_reset_reject_runtime_store_under_data_processed(
+    client: TestClient, tmp_path: Path
+) -> None:
+    store = app.state.rag_pipeline.retriever.store
+    upload_dir = documents_router.UPLOAD_DIR
+    baseline_dir = tmp_path / "baseline_store"
+    baseline_dir.mkdir()
+    (baseline_dir / "index.faiss").write_bytes(b"protected-baseline")
+
+    rogue_runtime = Path("data/processed/rogue_runtime")
+    assert not rogue_runtime.exists()
+
+    app.state.baseline_store_path = baseline_dir
+    app.state.runtime_store_path = rogue_runtime
+
+    files = {
+        "file": (
+            "rogue_upload.txt",
+            "台北是台灣的首都，人口約兩百五十萬。".encode("utf-8"),
+            "text/plain",
+        )
+    }
+    upload_resp = client.post("/documents/upload", files=files)
+    assert upload_resp.status_code == 500
+    assert store.saved_to is None
+    assert not upload_dir.exists() or list(upload_dir.iterdir()) == []
+    assert not rogue_runtime.exists()
+
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    preserved = upload_dir / "keep.txt"
+    preserved.write_bytes(b"keep-me")
+
+    reset_resp = client.post("/documents/reset")
+    assert reset_resp.status_code == 500
+    assert preserved.exists()
+    assert not rogue_runtime.exists()
+    assert (baseline_dir / "index.faiss").read_bytes() == b"protected-baseline"
+
+
 def test_ab_default_variants(client):
     r = client.post("/experiment/ab", json={"query": "台灣的首都？"}).json()
     names = [x["name"] for x in r["results"]]
@@ -506,11 +546,13 @@ def test_eval_inputs_include_benign_and_indirect():
 
 
 def test_lifespan_fails_closed_when_l2_enabled_and_checkpoint_missing(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     baseline = tmp_path / "baseline"
     baseline.mkdir()
-    monkeypatch.setenv("API_RUNTIME_STORE_PATH", str(tmp_path / "runtime_store"))
+    (baseline / "index.faiss").write_bytes(b"baseline-faiss-index")
+    runtime_store = tmp_path / "runtime_store"
+    monkeypatch.setenv("API_RUNTIME_STORE_PATH", str(runtime_store))
 
     cfg = deepcopy(load_config("configs/default.yaml"))
     cfg["rag"]["vector_store_path"] = str(baseline)
@@ -533,6 +575,11 @@ def test_lifespan_fails_closed_when_l2_enabled_and_checkpoint_missing(
 
     with pytest.raises(DefenseError, match="not found"):
         asyncio.run(_enter_lifespan())
+
+    assert not runtime_store.exists()
+    assert (baseline / "index.faiss").read_bytes() == b"baseline-faiss-index"
+    assert dummy_app.state.rag_pipeline is None
+    assert dummy_app.state.defense_pipeline is None
 
 
 def test_lifespan_allows_missing_l2_checkpoint_when_strict_l2_false(
@@ -711,6 +758,8 @@ def test_lifespan_clones_baseline_to_runtime_store_and_initializes_state(
             assert isinstance(dummy_app.state.variant_pipelines, LRUPipelineCache)
             assert dummy_app.state.variant_pipelines.maxsize == 16
             assert len(dummy_app.state.variant_pipelines) == 0
+            assert (runtime_store / "index.faiss").read_bytes() == b"fake-faiss-index"
+            assert captured["allowed_roots"] == (runtime_store,)
             with dummy_app.state.store_lock:
                 with dummy_app.state.store_lock:
                     pass
@@ -718,8 +767,10 @@ def test_lifespan_clones_baseline_to_runtime_store_and_initializes_state(
     asyncio.run(_enter_lifespan())
     assert captured["store_path"] == str(runtime_store)
     assert captured["store_path"] != str(baseline)
-    assert (runtime_store / "index.faiss").read_bytes() == b"fake-faiss-index"
+    assert not runtime_store.exists()
     assert (baseline / "index.faiss").read_bytes() == b"fake-faiss-index"
+    assert dummy_app.state.rag_pipeline is None
+    assert dummy_app.state.defense_pipeline is None
 
 
 def test_lifespan_uses_config_runtime_vector_store_path_when_env_unset(
@@ -752,10 +803,120 @@ def test_lifespan_uses_config_runtime_vector_store_path_when_env_unset(
     async def _enter_lifespan() -> None:
         async with lifespan(dummy_app):
             assert dummy_app.state.runtime_store_path == cfg_runtime
+            assert (cfg_runtime / "index.faiss").read_bytes() == b"cfg-faiss-index"
+            assert captured["allowed_roots"] == (cfg_runtime,)
 
     asyncio.run(_enter_lifespan())
     assert captured["store_path"] == str(cfg_runtime)
-    assert (cfg_runtime / "index.faiss").read_bytes() == b"cfg-faiss-index"
+    assert not cfg_runtime.exists()
+    assert (baseline / "index.faiss").read_bytes() == b"cfg-faiss-index"
+    assert dummy_app.state.rag_pipeline is None
+    assert dummy_app.state.defense_pipeline is None
+
+
+def test_lifespan_preserves_baseline_when_runtime_path_validation_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    baseline = tmp_path / "baseline"
+    baseline.mkdir()
+    (baseline / "index.faiss").write_bytes(b"protected-baseline")
+
+    monkeypatch.setenv("API_RUNTIME_STORE_PATH", str(baseline))
+
+    cfg = deepcopy(load_config("configs/default.yaml"))
+    cfg["rag"]["vector_store_path"] = str(baseline)
+    cfg["defense"]["enabled"] = False
+
+    monkeypatch.setattr(api_main, "load_env", lambda: False)
+    monkeypatch.setattr(api_main, "load_config", lambda _path: cfg)
+    monkeypatch.setattr("src.rag.RAGPipeline", lambda **_kw: _FakeRAG())
+
+    dummy_app = FastAPI()
+
+    async def _enter_lifespan() -> None:
+        async with lifespan(dummy_app):
+            pass
+
+    with pytest.raises(ValueError, match="must not equal"):
+        asyncio.run(_enter_lifespan())
+
+    assert (baseline / "index.faiss").read_bytes() == b"protected-baseline"
+    assert dummy_app.state.rag_pipeline is None
+    assert dummy_app.state.defense_pipeline is None
+
+
+def test_lifespan_pytest_offline_mode_skips_default_store_and_pipelines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("API_RUNTIME_STORE_PATH", raising=False)
+
+    baseline = tmp_path / "baseline"
+    baseline.mkdir()
+    (baseline / "index.faiss").write_bytes(b"baseline-faiss-bytes")
+    (baseline / "index.pkl").write_bytes(b"baseline-pkl-bytes")
+    baseline_snapshot = {p.name: p.read_bytes() for p in sorted(baseline.iterdir())}
+
+    cfg = deepcopy(load_config("configs/default.yaml"))
+    cfg["rag"]["vector_store_path"] = str(baseline)
+    cfg["rag"].pop("runtime_vector_store_path", None)
+    cfg["defense"]["enabled"] = True
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(api_main, "load_config", lambda _path: cfg)
+
+    default_runtime_dir = api_main.DEFAULT_RUNTIME_STORE_DIR
+    assert not default_runtime_dir.exists()
+
+    with TestClient(app) as live_client:
+        resp = live_client.get("/health")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "ok"
+        assert body["defense_enabled"] is False
+        assert body["l2_detector_active"] is False
+        assert app.state.rag_pipeline is None
+        assert app.state.defense_pipeline is None
+        assert app.state.runtime_store_path is None
+        assert not default_runtime_dir.exists()
+
+    assert app.state.rag_pipeline is None
+    assert app.state.defense_pipeline is None
+    assert app.state.runtime_store_path is None
+    assert not default_runtime_dir.exists()
+    assert {
+        p.name: p.read_bytes() for p in sorted(baseline.iterdir())
+    } == baseline_snapshot
+
+
+def test_load_env_skips_default_dotenv_under_pytest_but_allows_explicit_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert os.getenv("PYTEST_CURRENT_TEST")
+
+    real_load_dotenv = config_utils.load_dotenv
+    calls: list[tuple[str | Path | None, bool]] = []
+
+    def _spy_load_dotenv(
+        dotenv_path: str | Path | None = None, *, override: bool = False
+    ) -> bool:
+        calls.append((dotenv_path, override))
+        return real_load_dotenv(dotenv_path=dotenv_path, override=override)
+
+    monkeypatch.setattr(config_utils, "load_dotenv", _spy_load_dotenv)
+
+    assert config_utils.load_env() is False
+    assert calls == []
+
+    env_var = "PYTEST_EXPLICIT_DOTENV_GUARD_CHECK"
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"{env_var}=loaded_explicitly\n", encoding="utf-8")
+    os.environ.pop(env_var, None)
+    try:
+        assert config_utils.load_env(dotenv_path=env_file) is True
+        assert calls == [(env_file, False)]
+        assert os.getenv(env_var) == "loaded_explicitly"
+    finally:
+        os.environ.pop(env_var, None)
 
 
 def test_ab_strict_l2_shares_initialized_detector(client: TestClient) -> None:

@@ -9,15 +9,18 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from collections.abc import Callable, Hashable
+from collections.abc import Callable, Hashable, Sequence
+import os
 from pathlib import Path
 import shutil
+import stat
 import threading
 from typing import Any, Generic, TypeVar
 from uuid import uuid4
 
 DEFAULT_RUNTIME_STORE_DIR: Path = Path("data/runtime/vector_store")
 DEFAULT_RUNTIME_UPLOAD_DIR: Path = Path("data/runtime/uploads")
+PROTECTED_BASELINE_ROOT: Path = Path("data/processed")
 
 _STORE_LOCK_INIT_LOCK: threading.Lock = threading.Lock()
 
@@ -37,17 +40,108 @@ K = TypeVar("K", bound=Hashable)
 V = TypeVar("V")
 
 
-def clear_directory(target_dir: str | Path) -> None:
-    """Safely remove a runtime directory's contents and recreate it."""
+def _handle_remove_readonly(
+    func: Callable[[Any], Any],
+    path: str,
+    _exc: BaseException,
+) -> None:
+    """Retry ``shutil.rmtree`` removal after clearing read-only attributes."""
+    if not isinstance(_exc, PermissionError):
+        raise _exc
+    target = Path(path)
+    parent = target.parent
+    try:
+        if parent != target and parent.exists() and not parent.is_symlink():
+            os.chmod(parent, parent.stat().st_mode | stat.S_IWRITE)
+    except OSError:
+        pass
+    try:
+        os.chmod(path, os.lstat(path).st_mode | stat.S_IWRITE)
+    except OSError:
+        os.chmod(path, stat.S_IWRITE)
+    func(path)
+
+
+def _make_writable_tree(root: Path) -> None:
+    """Ensure ``root`` and all non-symlink directories/files under it are writable."""
+    if root.is_symlink() or not root.exists():
+        return
+    os.chmod(root, root.stat().st_mode | stat.S_IWRITE)
+    if not root.is_dir():
+        return
+    for current_root, dirnames, filenames in os.walk(root, followlinks=False):
+        current_path = Path(current_root)
+        dirnames[:] = [
+            name for name in dirnames if not (current_path / name).is_symlink()
+        ]
+        for name in dirnames:
+            dir_path = current_path / name
+            os.chmod(dir_path, dir_path.stat().st_mode | stat.S_IWRITE)
+        for name in filenames:
+            file_path = current_path / name
+            if file_path.is_symlink():
+                continue
+            os.chmod(file_path, file_path.stat().st_mode | stat.S_IWRITE)
+
+
+def remove_directory(target_dir: str | Path) -> None:
+    """Safely remove a runtime directory, file, or symlink without recreating it."""
     target = Path(target_dir)
     resolved = target.resolve()
     if resolved == resolved.parent:
-        raise ValueError(f"Refusing to clear root directory: {target}")
-    if target.is_symlink() or target.is_file():
+        raise ValueError(f"Refusing to remove root directory: {target}")
+    if target.is_symlink():
+        target.unlink()
+    elif target.is_file():
+        os.chmod(target, stat.S_IWRITE)
         target.unlink()
     elif target.exists():
-        shutil.rmtree(target)
-    target.mkdir(parents=True, exist_ok=True)
+        shutil.rmtree(target, onexc=_handle_remove_readonly)
+
+
+def clear_directory(target_dir: str | Path) -> None:
+    """Safely remove a runtime directory's contents and recreate it."""
+    remove_directory(target_dir)
+    Path(target_dir).mkdir(parents=True, exist_ok=True)
+
+
+def validate_runtime_store_path(
+    runtime_path: str | Path,
+    protected_paths: Sequence[str | Path] = (),
+) -> Path:
+    """Validate that a runtime vector store path is isolated from protected roots.
+
+    Rejects paths equal to or overlapping any path in ``protected_paths`` as
+    well as anything targeting or overlapping ``PROTECTED_BASELINE_ROOT``
+    (``data/processed``).
+    """
+    runtime = Path(runtime_path)
+    runtime_resolved = runtime.resolve()
+
+    for protected in protected_paths:
+        protected_resolved = Path(protected).resolve()
+        if runtime_resolved == protected_resolved:
+            raise ValueError(
+                "Runtime vector store path must not equal the baseline store path"
+            )
+        if runtime_resolved.is_relative_to(
+            protected_resolved
+        ) or protected_resolved.is_relative_to(runtime_resolved):
+            raise ValueError(
+                "Runtime vector store path must not overlap with the baseline store path"
+            )
+
+    protected_root = PROTECTED_BASELINE_ROOT.resolve()
+    if (
+        runtime_resolved == protected_root
+        or runtime_resolved.is_relative_to(protected_root)
+        or protected_root.is_relative_to(runtime_resolved)
+    ):
+        raise ValueError(
+            "Runtime vector store path must not be located under or overlap "
+            f"{PROTECTED_BASELINE_ROOT.as_posix()}"
+        )
+    return runtime
 
 
 def prepare_runtime_store(
@@ -56,24 +150,12 @@ def prepare_runtime_store(
 ) -> Path:
     """Clone the baseline vector store into an isolated runtime directory.
 
-    Rejects identical or overlapping paths so the frozen baseline store is
-    never overwritten or cleared in place.
+    Rejects identical, overlapping, or ``data/processed`` paths so the frozen
+    baseline store is never overwritten or cleared in place.
     """
     baseline = Path(baseline_path)
-    runtime = Path(runtime_path)
-    baseline_resolved = baseline.resolve()
-    runtime_resolved = runtime.resolve()
+    runtime = validate_runtime_store_path(runtime_path, (baseline,))
 
-    if baseline_resolved == runtime_resolved:
-        raise ValueError(
-            "Runtime vector store path must not equal the baseline store path"
-        )
-    if runtime_resolved.is_relative_to(
-        baseline_resolved
-    ) or baseline_resolved.is_relative_to(runtime_resolved):
-        raise ValueError(
-            "Runtime vector store path must not overlap with the baseline store path"
-        )
     if not baseline.exists():
         raise FileNotFoundError(f"Baseline vector store not found: {baseline}")
     if not baseline.is_dir():
@@ -82,7 +164,13 @@ def prepare_runtime_store(
         )
 
     clear_directory(runtime)
-    shutil.copytree(baseline, runtime, dirs_exist_ok=True)
+    shutil.copytree(
+        baseline,
+        runtime,
+        dirs_exist_ok=True,
+        copy_function=shutil.copyfile,
+    )
+    _make_writable_tree(runtime)
     return runtime
 
 

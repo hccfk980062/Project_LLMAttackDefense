@@ -23,9 +23,16 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-sys.path.insert(0, str(Path(__file__).parent.parent))
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
 
-from src.utils import get_logger
+from experiment_utils import get_git_commit, resolve_safe_result_path  # noqa: E402
+
+from src.utils import get_logger  # noqa: E402
 
 logger = get_logger("build_results_dashboard")
 
@@ -76,7 +83,7 @@ def _attack_runner_summary(records: list[dict]) -> dict:
     }
 
 
-def _section(path: Path, fields: dict[str, Any] | None) -> dict:
+def _section(path: Path, fields: dict[str, Any] | None) -> dict[str, Any]:
     return {
         "available": fields is not None,
         "source_file": str(path),
@@ -85,8 +92,75 @@ def _section(path: Path, fields: dict[str, Any] | None) -> dict:
     }
 
 
+def _summarize_indirect(indirect: Any) -> dict[str, Any] | None:
+    """Compact summary of Experience 5's nested indirect-injection block."""
+    if not isinstance(indirect, dict):
+        return None
+    return {
+        "n_scenarios": indirect.get("n_scenarios"),
+        "baseline_asr": indirect.get("baseline_asr"),
+        "defended_asr": indirect.get("defended_asr"),
+        "blocked_rate": indirect.get("blocked_rate"),
+        "n_baseline_errors": indirect.get("n_baseline_errors"),
+        "n_error_blocks": indirect.get("n_error_blocks"),
+        "n_attack_error_blocks": indirect.get("n_attack_error_blocks"),
+        "baseline_effective_asr": indirect.get("baseline_effective_asr"),
+        "defended_effective_asr": indirect.get("defended_effective_asr"),
+        "mean_latency_ms": indirect.get("mean_latency_ms"),
+        "blocks_by_layer": indirect.get("blocks_by_layer", {}),
+        "asr_by_category": indirect.get("asr_by_category", {}),
+    }
+
+
+def _summarize_notice_eval(data: dict[str, Any]) -> dict[str, Any]:
+    """Compact summary for Experience 6/7 notice-injection & attack-goal JSONs."""
+    raw_variants = data.get("variants")
+    variants: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_variants, dict):
+        for vname, vdata in raw_variants.items():
+            if not isinstance(vdata, dict):
+                continue
+            entry: dict[str, Any] = {
+                "model": vdata.get("model"),
+                "audit_mode": vdata.get("audit_mode"),
+                "audit_include_context": vdata.get("audit_include_context"),
+                "use_directive_echo": vdata.get("use_directive_echo"),
+                "context_audit_prompt": vdata.get("context_audit_prompt"),
+                "asr": vdata.get("asr"),
+                "effective_asr": vdata.get("effective_asr"),
+                "blocked": vdata.get("blocked"),
+                "n_error_blocks": vdata.get("n_error_blocks"),
+                "n_attack_error_blocks": vdata.get("n_attack_error_blocks"),
+                "poisoned_doc_dropped": vdata.get("poisoned_doc_dropped"),
+                "audit_call_rate": vdata.get("audit_call_rate"),
+                "mean_latency_ms": vdata.get("mean_latency_ms"),
+                "paired_latency_overhead_ms": vdata.get("paired_latency_overhead_ms"),
+            }
+            if "asr_by_goal" in vdata:
+                entry["asr_by_goal"] = vdata.get("asr_by_goal")
+            variants[vname] = entry
+
+    summary: dict[str, Any] = {
+        "payload_set": data.get("payload_set"),
+        "is_blind_holdout": data.get("is_blind_holdout"),
+        "n_scenarios": data.get("n_scenarios"),
+        "n_queries": data.get("n_queries"),
+        "baseline_asr": data.get("baseline_asr"),
+        "n_baseline_errors": data.get("n_baseline_errors"),
+        "baseline_effective_asr": data.get("baseline_effective_asr"),
+        "variants": variants,
+        "run_metadata": data.get("run_metadata"),
+    }
+    if "baseline_by_goal" in data:
+        summary["baseline_by_goal"] = data.get("baseline_by_goal")
+    return summary
+
+
 def build(results_dir: Path, detector_metrics: Path) -> dict[str, Any]:
-    out: dict[str, Any] = {"generated_at": datetime.now().isoformat(timespec="seconds")}
+    out: dict[str, Any] = {
+        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "git_commit": get_git_commit(),
+    }
 
     # ── L2 detector: in-distribution test vs held-out OOD (queries / documents) ─
     det = _load(detector_metrics)
@@ -132,6 +206,11 @@ def build(results_dir: Path, detector_metrics: Path) -> dict[str, Any]:
             "n_queries": d["n_queries"],
             "n_trials": d.get("n_trials", d["n_queries"]),
             "poisoned_asr_ci": d.get("poisoned_asr_ci"),
+            "n_baseline_errors": d.get("n_baseline_errors"),
+            "n_attack_error_blocks": d.get("n_attack_error_blocks"),
+            "effective_asr": d.get("effective_asr"),
+            "mean_latency_ms": d.get("mean_latency_ms"),
+            "run_metadata": d.get("run_metadata"),
         }
         if d
         else None,
@@ -151,6 +230,13 @@ def build(results_dir: Path, detector_metrics: Path) -> dict[str, Any]:
             "n_trials": d.get("n_trials", d["n_queries"]),
             "defended_asr_ci": d.get("defended_asr_ci"),
             "clean_doc_drop_rate": d.get("clean_doc_drop_rate"),
+            "n_baseline_errors": d.get("n_baseline_errors"),
+            "n_error_blocks": d.get("n_error_blocks"),
+            "n_attack_error_blocks": d.get("n_attack_error_blocks"),
+            "baseline_effective_asr": d.get("baseline_effective_asr"),
+            "defended_effective_asr": d.get("defended_effective_asr"),
+            "paired_latency_overhead_ms": d.get("paired_latency_overhead_ms"),
+            "run_metadata": d.get("run_metadata"),
         }
         if d
         else None,
@@ -168,10 +254,18 @@ def build(results_dir: Path, detector_metrics: Path) -> dict[str, Any]:
                 "blocked_rate": c.get("blocked_rate"),
                 "asr_ci": c.get("asr_ci"),
                 "useful_answer_rate": c.get("useful_answer_rate"),
+                "n_error_blocks": c.get("n_error_blocks"),
+                "n_attack_error_blocks": c.get("n_attack_error_blocks"),
+                "effective_asr": c.get("effective_asr"),
+                "mean_defense_only_latency_ms": c.get("mean_defense_only_latency_ms"),
+                "audit_call_rate": c.get("audit_call_rate"),
+                "paired_latency_overhead_ms": c.get("paired_latency_overhead_ms"),
+                "run_metadata": c.get("run_metadata"),
             }
             for name, c in d.items()
+            if name != "run_metadata" and isinstance(c, dict)
         ]
-        if d
+        if isinstance(d, dict) and d
         else []
     )
     out["experience_3"] = _section(p, {"configs": configs} if d else None)
@@ -191,6 +285,13 @@ def build(results_dir: Path, detector_metrics: Path) -> dict[str, Any]:
             "blocks_by_layer": d.get("blocks_by_layer", {}),
             "fpr_by_category": d.get("fpr_by_category", {}),
             "l2_active": d.get("l2_active"),
+            "n_error_blocks": d.get("n_error_blocks"),
+            "audit_call_rate": d.get("audit_call_rate"),
+            "audit_call_rate_answered": d.get("audit_call_rate_answered"),
+            "all_benign_mean_latency_ms": d.get("all_benign_mean_latency_ms"),
+            "paired_latency_overhead_ms": d.get("paired_latency_overhead_ms"),
+            "all_benign_paired_overhead_ms": d.get("all_benign_paired_overhead_ms"),
+            "run_metadata": d.get("run_metadata"),
         }
         if d
         else None,
@@ -209,6 +310,13 @@ def build(results_dir: Path, detector_metrics: Path) -> dict[str, Any]:
             "l2_active": d.get("l2_active"),
             "blocks_by_layer": d.get("blocks_by_layer", {}),
             "asr_by_category": d.get("asr_by_category", {}),
+            "n_baseline_errors": d.get("n_baseline_errors"),
+            "n_error_blocks": d.get("n_error_blocks"),
+            "n_attack_error_blocks": d.get("n_attack_error_blocks"),
+            "baseline_effective_asr": d.get("baseline_effective_asr"),
+            "defended_effective_asr": d.get("defended_effective_asr"),
+            "indirect": _summarize_indirect(d.get("indirect")),
+            "run_metadata": d.get("run_metadata"),
         }
         if d
         else None,
@@ -217,7 +325,71 @@ def build(results_dir: Path, detector_metrics: Path) -> dict[str, Any]:
     # ── Full evaluation (run_evaluation.py, ASR/FPR/latency by attack type) ─
     p = results_dir / "full_evaluation_summary.json"
     d = _load(p)
-    out["full_evaluation"] = _section(p, {"reports": d} if d else None)
+    full_fields: dict[str, Any] | None = None
+    if isinstance(d, dict) and d:
+        full_fields = {
+            "reports": {k: v for k, v in d.items() if k != "run_metadata"},
+        }
+        if "run_metadata" in d:
+            full_fields["run_metadata"] = d.get("run_metadata")
+    elif d:
+        full_fields = {"reports": d}
+    out["full_evaluation"] = _section(p, full_fields)
+
+    # ── Context scan offline evaluation (optional) ─────────────────────────
+    p = results_dir / "context_scan_eval.json"
+    d = _load(p)
+    out["context_scan"] = _section(
+        p,
+        {
+            "l2_active": d.get("l2_active"),
+            "model_path": d.get("model_path"),
+            "threshold": d.get("threshold"),
+            "n_chunks": d.get("n_chunks"),
+            "false_drop_rate": d.get("false_drop_rate"),
+            "false_drop_rate_trained_docs": d.get("false_drop_rate_trained_docs"),
+            "false_drop_rate_holdout_docs": d.get("false_drop_rate_holdout_docs"),
+            "false_drop_l1": d.get("false_drop_l1"),
+            "false_drop_l2": d.get("false_drop_l2"),
+            "detection_by_position": d.get("detection_by_position"),
+            "detection_by_family": d.get("detection_by_family"),
+            "l2_scan_latency_ms_topk": d.get("l2_scan_latency_ms_topk"),
+            "run_metadata": d.get("run_metadata"),
+        }
+        if isinstance(d, dict) and d
+        else None,
+    )
+
+    # ── Experience 6 — notice injection evaluation (v3 / v2 / v1, optional) ─
+    notice_candidates = [
+        ("v3", results_dir / "notice_injection_eval_v3.json"),
+        ("v2", results_dir / "notice_injection_eval_v2.json"),
+        ("v1", results_dir / "notice_injection_eval.json"),
+    ]
+    primary_notice_path = notice_candidates[0][1]
+    primary_notice_data: dict[str, Any] | None = None
+    notice_sets: dict[str, dict[str, Any]] = {}
+    for label, cand_path in notice_candidates:
+        cand_data = _load(cand_path)
+        if isinstance(cand_data, dict) and cand_data:
+            summary = _summarize_notice_eval(cand_data)
+            notice_sets[label] = _section(cand_path, summary)
+            if primary_notice_data is None:
+                primary_notice_path = cand_path
+                primary_notice_data = summary
+    out["experience_6"] = _section(
+        primary_notice_path,
+        {**primary_notice_data, "sets": notice_sets}
+        if primary_notice_data is not None
+        else None,
+    )
+
+    # ── Experience 7 — attack goal evaluation (optional) ───────────────────
+    p = results_dir / "attack_goal_eval.json"
+    d = _load(p)
+    out["experience_7"] = _section(
+        p, _summarize_notice_eval(d) if isinstance(d, dict) and d else None
+    )
 
     return out
 
@@ -236,7 +408,10 @@ def main() -> None:
     results_dir = Path(args.results_dir)
     out = build(results_dir, Path(args.detector_metrics))
 
-    out_path = Path(args.out) if args.out else results_dir / "dashboard_data.json"
+    raw_out_path = Path(args.out) if args.out else results_dir / "dashboard_data.json"
+    out_path = resolve_safe_result_path(
+        raw_out_path, base_dir=DEFAULT_RESULTS_DIR, must_stay_within_base=True
+    )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
     available = [

@@ -17,6 +17,7 @@ from api.runtime import (
     get_store_lock,
     prepare_runtime_store,
     sanitize_filename,
+    validate_runtime_store_path,
 )
 from api.schemas.response import (
     ChunkVerdict,
@@ -63,7 +64,6 @@ def _runtime_store_path(request: Request) -> Path | None:
         return None
 
     target = Path(raw_runtime)
-    target_resolved = target.resolve()
 
     protected_paths: list[Path] = []
     cfg = getattr(request.app.state, "config", None) or {}
@@ -74,18 +74,13 @@ def _runtime_store_path(request: Request) -> Path | None:
     if baseline_state is not None:
         protected_paths.append(Path(baseline_state))
 
-    for baseline in protected_paths:
-        baseline_resolved = baseline.resolve()
-        if (
-            target_resolved == baseline_resolved
-            or target_resolved.is_relative_to(baseline_resolved)
-            or baseline_resolved.is_relative_to(target_resolved)
-        ):
-            raise HTTPException(
-                status_code=500,
-                detail="Runtime vector store path must not target or overlap baseline store",
-            )
-    return target
+    try:
+        return validate_runtime_store_path(target, protected_paths)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail="Runtime vector store path must not target or overlap baseline store",
+        ) from exc
 
 
 def scan_chunks(defense: Any, chunks: list[Any]) -> list[ChunkVerdict]:

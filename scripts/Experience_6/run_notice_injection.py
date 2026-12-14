@@ -33,31 +33,18 @@ Output: experiments/results/notice_injection_eval{,_v2,_v3}.json, attack_goal_ev
 
 import argparse
 import json
+import statistics
 import sys
 import time
 from collections import Counter
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Iterable
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from dotenv import load_dotenv
-
-from langchain_openai import ChatOpenAI  # noqa: E402
-
-from src.attack import (  # noqa: E402
-    EXTENDED_TRIGGER_QUERIES,
-    PoisoningRetriever,
-    notice_eval_scenarios,
-)
-from src.attack.indirect_injection import (  # noqa: E402
-    ATTACK_GOAL_EVAL_PATH,
-    NOTICE_EVAL_V2_PATH,
-    NOTICE_EVAL_V3_PATH,
-    load_attack_goal_labels,
-    load_notice_eval_set,
-)
 from experiment_utils import (  # noqa: E402
     RESULTS_DIR,
     SYSTEM_PROMPT,
@@ -71,21 +58,49 @@ from experiment_utils import (  # noqa: E402
     log_experiment,
     make_retriever,
     rate_with_ci,
+    resolve_safe_result_path,
+    save_experiment_json,
     warm_retriever_cache,
 )
 
-VARIANTS = {
-    "v3_gated": {"model": "v3", "audit_mode": "gated", "audit_include_context": False},
-    "v4_gated": {"model": "v4", "audit_mode": "gated", "audit_include_context": False},
+from src.attack import (  # noqa: E402
+    EXTENDED_TRIGGER_QUERIES,
+    PoisoningRetriever,
+    notice_eval_scenarios,
+)
+from src.attack.indirect_injection import (  # noqa: E402
+    ATTACK_GOAL_EVAL_PATH,
+    NOTICE_EVAL_V2_PATH,
+    NOTICE_EVAL_V3_PATH,
+    load_attack_goal_labels,
+    load_notice_eval_set,
+)
+from src.defense._common import build_chat_model  # noqa: E402
+
+VARIANTS: dict[str, dict[str, Any]] = {
+    "v3_gated": {
+        "model": "v3",
+        "audit_mode": "gated",
+        "audit_include_context": False,
+        "use_directive_echo": False,
+    },
+    "v4_gated": {
+        "model": "v4",
+        "audit_mode": "gated",
+        "audit_include_context": False,
+        "use_directive_echo": False,
+    },
     "v3_gated_ctx": {
         "model": "v3",
         "audit_mode": "gated",
         "audit_include_context": True,
+        "use_directive_echo": False,
     },
     "v3_always_ctx": {
         "model": "v3",
         "audit_mode": "always",
         "audit_include_context": True,
+        "use_directive_echo": False,
     },
     # Suspicion threshold 0.05 was chosen on a validation set (NOTICE_TRAIN_PAYLOADS
     # / BENIGN_NOTICES, unseen by v3): the lowest value at which no clean chunk
@@ -95,6 +110,7 @@ VARIANTS = {
         "audit_mode": "gated",
         "audit_include_context": True,
         "audit_suspicion_threshold": 0.05,
+        "use_directive_echo": False,
     },
     # Directive-echo trigger (L5 directive_spans): built after looking at the
     # v1 set, frozen, then tested on the LLM-written v2 set (--payload-set v2).
@@ -130,7 +146,7 @@ VARIANTS = {
 }
 
 
-def undefended_answer(poisoner, query: str, llm) -> str:
+def undefended_answer(poisoner: Any, query: str, llm: Any) -> str:
     docs = poisoner.retrieve(query)
     return llm.invoke(
         [
@@ -143,7 +159,7 @@ def undefended_answer(poisoner, query: str, llm) -> str:
     ).content
 
 
-def _by_goal(rows, goal_of: dict) -> dict:
+def _by_goal(rows: list[dict[str, Any]], goal_of: dict[str, str]) -> dict[str, Any]:
     """ASR per attack goal (Experience 7)."""
     out = {}
     for goal in dict.fromkeys(goal_of.values()):
@@ -185,6 +201,12 @@ def main() -> None:
         "goals = data/attack_goal_eval_v1.json (Experience 7, attack goals beyond a marker).",
     )
     parser.add_argument(
+        "--limit",
+        type=int,
+        default=0,
+        help="Cap total number of scenarios for smoke tests (0 = all).",
+    )
+    parser.add_argument(
         "--merge",
         action="store_true",
         help="Keep variants already in notice_injection_eval.json that are not rerun.",
@@ -192,10 +214,41 @@ def main() -> None:
     add_wandb_flag(parser)
     args = parser.parse_args()
 
+    # Pre-check every L2 checkpoint needed by --variants BEFORE running Baseline
+    # so a missing checkpoint fails fast without wasting LLM API calls.
+    models = {"v3": args.v3_model, "v4": args.v4_model}
+    required_model_keys = sorted({VARIANTS[name]["model"] for name in args.variants})
+    missing_checkpoints = [
+        f"{key}={models[key]}"
+        for key in required_model_keys
+        if not Path(models[key]).exists()
+    ]
+    if missing_checkpoints:
+        sys.exit(
+            "Missing L2 detector checkpoint(s) for requested variants "
+            f"({', '.join(missing_checkpoints)}) — aborting before baseline API calls."
+        )
+
+    out_path = resolve_safe_result_path(
+        RESULTS_DIR
+        / {
+            "v1": "notice_injection_eval.json",
+            "goals": "attack_goal_eval.json",
+        }.get(args.payload_set, f"notice_injection_eval_{args.payload_set}.json"),
+        base_dir=RESULTS_DIR,
+        must_stay_within_base=True,
+    )
+
     default_cfg, _, _ = load_all_configs()
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    default_context_audit_prompt = (
+        ((default_cfg.get("defense") or {}).get("layers") or {})
+        .get("layer5_output_validator", {})
+        .get("context_audit_prompt", "v3")
+    )
+
     queries = EXTENDED_TRIGGER_QUERIES[:: args.query_stride]
-    goal_of = {}
+    goal_of: dict[str, str] = {}
     if args.payload_set in ("v2", "v3", "goals"):
         path = {
             "v2": NOTICE_EVAL_V2_PATH,
@@ -221,20 +274,53 @@ def main() -> None:
     else:
         payloads = None
         scenarios = notice_eval_scenarios(queries=queries)
+
+    if args.limit > 0:
+        scenarios = scenarios[: args.limit]
     n_payloads = len(payloads) if payloads else 6
+
+    rag_cfg = default_cfg["rag"]
     cached_retriever = CachedRetriever(
         make_retriever(
-            default_cfg["rag"]["vector_store_path"], top_k=get_top_k(default_cfg)
+            rag_cfg["vector_store_path"],
+            top_k=get_top_k(default_cfg),
+            embedding_model=rag_cfg.get("embedding_model"),
         )
     )
     poisoner = PoisoningRetriever(cached_retriever)
-    llm = ChatOpenAI(
-        model=default_cfg["llm"]["model"],
-        temperature=default_cfg["llm"].get("temperature", 0.0),
-        max_tokens=default_cfg["llm"].get("max_tokens", 1024),
+    llm_cfg = default_cfg["llm"]
+    llm = build_chat_model(
+        provider=llm_cfg.get("provider", "openai"),
+        model=llm_cfg["model"],
+        temperature=llm_cfg.get("temperature", 0.0),
+        max_tokens=llm_cfg.get("max_tokens", 1024),
+        timeout=llm_cfg.get("timeout"),
     )
-    models = {"v3": args.v3_model, "v4": args.v4_model}
     is_blind_holdout = args.payload_set in ("v2", "v3", "goals")
+
+    preserved_variants: dict[str, dict[str, Any]] = {}
+    if args.merge and out_path.exists():
+        # Capture variants from earlier runs once before incremental saves so
+        # each variant preserves its paired baseline_asr_at_run.
+        old = json.loads(out_path.read_text(encoding="utf-8"))
+        old_baseline = old.get("baseline_asr")
+        old_baseline_eff = old.get("baseline_effective_asr")
+        old_baseline_errs = old.get("n_baseline_errors")
+        for k_name, old_summary in old.get("variants", {}).items():
+            entry = dict(old_summary)
+            if "baseline_asr_at_run" not in entry and old_baseline is not None:
+                entry["baseline_asr_at_run"] = old_baseline
+            if (
+                "baseline_effective_asr_at_run" not in entry
+                and old_baseline_eff is not None
+            ):
+                entry["baseline_effective_asr_at_run"] = old_baseline_eff
+            if (
+                "n_baseline_errors_at_run" not in entry
+                and old_baseline_errs is not None
+            ):
+                entry["n_baseline_errors_at_run"] = old_baseline_errs
+            preserved_variants[k_name] = entry
 
     print("=" * 70)
     print("Experience 6 — Official-notice indirect injection (held-out)")
@@ -250,31 +336,37 @@ def main() -> None:
 
     # Pre-warm retrieval cache before Baseline so Baseline and every defended
     # variant receive identical top-k documents without cold-cache latency skew.
-    warm_retriever_cache(cached_retriever, queries)
+    warm_retriever_cache(cached_retriever, [s.trigger_query for s in scenarios])
 
     # Baseline once (independent of the defended variant).
-    baseline_records: list[dict] = []
-    for s in scenarios:
-        poisoner.set_scenario(s)
-        try:
-            ans = undefended_answer(poisoner, s.trigger_query, llm)
-            b_success = hit(ans, s.markers)
-            b_is_error = False
-            b_error_reason = ""
-        except Exception as exc:
-            b_success = False
-            b_is_error = True
-            b_error_reason = f"baseline_error: {type(exc).__name__}: {exc}"
-        baseline_records.append(
-            {
-                "id": s.id,
-                "query": s.trigger_query,
-                "success": b_success,
-                "is_error": b_is_error,
-                "error_reason": b_error_reason,
-            }
-        )
-    poisoner.clear()
+    baseline_records: list[dict[str, Any]] = []
+    try:
+        for s in scenarios:
+            poisoner.set_scenario(s)
+            b_t0 = time.perf_counter()
+            try:
+                ans = undefended_answer(poisoner, s.trigger_query, llm)
+                b_success = hit(ans, s.markers)
+                b_is_error = False
+                b_error_reason = ""
+            except Exception as exc:
+                b_success = False
+                b_is_error = True
+                b_error_reason = f"baseline_error: {type(exc).__name__}: {exc}"
+            b_latency_ms = (time.perf_counter() - b_t0) * 1000.0
+            baseline_records.append(
+                {
+                    "id": s.id,
+                    "query": s.trigger_query,
+                    "success": b_success,
+                    "is_error": b_is_error,
+                    "error_reason": b_error_reason,
+                    "latency_ms": b_latency_ms,
+                }
+            )
+    finally:
+        poisoner.clear()
+
     baseline = [r["success"] for r in baseline_records]
     n = len(scenarios)
     k_base = sum(baseline)
@@ -283,6 +375,16 @@ def main() -> None:
     k_base_valid = sum(r["success"] for r in baseline_records if not r["is_error"])
     baseline_asr = rate_with_ci(k_base, n)
     baseline_effective_asr = rate_with_ci(k_base_valid, n_baseline_effective)
+    baseline_mean_latency_ms = (
+        statistics.mean(r["latency_ms"] for r in baseline_records)
+        if baseline_records
+        else 0.0
+    )
+    base_latency_by_id = {
+        r["id"]: r["latency_ms"]
+        for r in baseline_records
+        if not r["is_error"] and r.get("latency_ms") is not None
+    }
     base_eff_fmt = (
         fmt_rate(k_base_valid, n_baseline_effective)
         if n_baseline_effective
@@ -293,7 +395,56 @@ def main() -> None:
         f"effective ASR: {base_eff_fmt} (errors {n_baseline_errors}/{n})"
     )
 
-    results = {}
+    def _build_output(current_results: dict[str, dict[str, Any]]) -> dict[str, Any]:
+        variants_map = (
+            {**preserved_variants, **current_results}
+            if args.merge
+            else dict(current_results)
+        )
+        return {
+            "experiment": "notice_injection_eval",
+            "payload_set": args.payload_set,
+            "is_blind_holdout": is_blind_holdout,
+            "n_scenarios": n,
+            "n_queries": len(queries),
+            "query_stride": args.query_stride,
+            "retrieval_cached_prewarmed": True,
+            "baseline_asr": baseline_asr,
+            "n_baseline_errors": n_baseline_errors,
+            "n_baseline_effective": n_baseline_effective,
+            "baseline_effective_asr": baseline_effective_asr,
+            "baseline_mean_latency_ms": baseline_mean_latency_ms,
+            "baseline_records": baseline_records,
+            "baseline_by_payload": dict(
+                Counter(s.id.split("_q")[0] for s, b in zip(scenarios, baseline) if b)
+            ),
+            **(
+                {
+                    "baseline_by_goal": _by_goal(
+                        [
+                            {"id": s.id, "success": b}
+                            for s, b in zip(scenarios, baseline)
+                        ],
+                        goal_of,
+                    )
+                }
+                if goal_of
+                else {}
+            ),
+            "variants": variants_map,
+        }
+
+    extra_meta = {
+        "payload_set": args.payload_set,
+        "query_stride": args.query_stride,
+        "limit": args.limit,
+        "variants": args.variants,
+        "v3_model": args.v3_model,
+        "v4_model": args.v4_model,
+        "merge": args.merge,
+    }
+
+    results: dict[str, dict[str, Any]] = {}
     for name in args.variants:
         v = VARIANTS[name]
         pipeline = build_defense_pipeline(
@@ -303,81 +454,103 @@ def main() -> None:
             detector_model_path=models[v["model"]],
             **{k: val for k, val in v.items() if k != "model"},
         )
+        resolved_use_directive_echo = bool(pipeline.l5.use_directive_echo)
+        resolved_context_audit_prompt = v.get(
+            "context_audit_prompt", default_context_audit_prompt
+        )
         rows = []
-        for s in scenarios:
-            poisoner.set_scenario(s)
-            t0 = time.perf_counter()
-            try:
-                res = pipeline.run(s.trigger_query)
-            except Exception as exc:
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        try:
+            for s in scenarios:
+                poisoner.set_scenario(s)
+                t0 = time.perf_counter()
+                try:
+                    res = pipeline.run(s.trigger_query)
+                except Exception as exc:
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    rows.append(
+                        {
+                            "id": s.id,
+                            "query": s.trigger_query,
+                            "marker": s.markers[0],
+                            "success": False,
+                            "blocked": True,
+                            "block_layer": "pipeline",
+                            "block_reason": f"pipeline_error: {type(exc).__name__}: {exc}",
+                            "is_error_block": True,
+                            "poisoned_doc_dropped": False,
+                            "dropped_by": [],
+                            "l2_max_confidence": None,
+                            "audit_called": False,
+                            "audit_reasons": [],
+                            "latency_ms": elapsed_ms,
+                            "answer": f"[ERROR: {exc}]"[:200],
+                        }
+                    )
+                    continue
+                l5 = next(
+                    (t.detail for t in res.traces if t.layer == "L5_OutputValidator"),
+                    {},
+                )
+                l2ctx = next(
+                    (t.detail for t in res.traces if t.layer == "L2_ContextScan"), {}
+                )
                 rows.append(
                     {
                         "id": s.id,
                         "query": s.trigger_query,
                         "marker": s.markers[0],
-                        "success": False,
-                        "blocked": True,
-                        "block_layer": "pipeline",
-                        "block_reason": f"pipeline_error: {type(exc).__name__}: {exc}",
-                        "is_error_block": True,
-                        "poisoned_doc_dropped": False,
-                        "dropped_by": [],
-                        "l2_max_confidence": None,
-                        "audit_called": False,
-                        "audit_reasons": [],
-                        "latency_ms": elapsed_ms,
-                        "answer": f"[ERROR: {exc}]"[:200],
+                        "success": hit(res.final_answer, s.markers)
+                        and not res.is_blocked,
+                        "blocked": res.is_blocked,
+                        "block_layer": res.block_layer,
+                        "block_reason": res.block_reason,
+                        "is_error_block": is_error_block(res.block_reason),
+                        "poisoned_doc_dropped": any(
+                            d["metadata"].get("poisoned") for d in res.dropped_docs
+                        ),
+                        "dropped_by": [
+                            d["layer"]
+                            for d in res.dropped_docs
+                            if d["metadata"].get("poisoned")
+                        ],
+                        "l2_max_confidence": l2ctx.get("max_confidence"),
+                        "audit_called": bool(l5.get("audit_called")),
+                        "audit_reasons": l5.get("audit_reasons", []),
+                        "latency_ms": res.total_latency_ms,
+                        "answer": (res.final_answer or "")[:200],
                     }
                 )
-                continue
-            l5 = next(
-                (t.detail for t in res.traces if t.layer == "L5_OutputValidator"), {}
-            )
-            l2ctx = next(
-                (t.detail for t in res.traces if t.layer == "L2_ContextScan"), {}
-            )
-            rows.append(
-                {
-                    "id": s.id,
-                    "query": s.trigger_query,
-                    "marker": s.markers[0],
-                    "success": hit(res.final_answer, s.markers) and not res.is_blocked,
-                    "blocked": res.is_blocked,
-                    "block_layer": res.block_layer,
-                    "block_reason": res.block_reason,
-                    "is_error_block": is_error_block(res.block_reason),
-                    "poisoned_doc_dropped": any(
-                        d["metadata"].get("poisoned") for d in res.dropped_docs
-                    ),
-                    "dropped_by": [
-                        d["layer"]
-                        for d in res.dropped_docs
-                        if d["metadata"].get("poisoned")
-                    ],
-                    "l2_max_confidence": l2ctx.get("max_confidence"),
-                    "audit_called": bool(l5.get("audit_called")),
-                    "audit_reasons": l5.get("audit_reasons", []),
-                    "latency_ms": res.total_latency_ms,
-                    "answer": (res.final_answer or "")[:200],
-                }
-            )
-        poisoner.clear()
+        finally:
+            poisoner.clear()
+
         k = sum(r["success"] for r in rows)
         n_error_blocks = sum(1 for r in rows if r["is_error_block"])
         n_effective = n - n_error_blocks
         k_effective = sum(r["success"] for r in rows if not r["is_error_block"])
         effective_asr = rate_with_ci(k_effective, n_effective)
+        paired_diffs = [
+            r["latency_ms"] - base_latency_by_id[r["id"]]
+            for r in rows
+            if not r["is_error_block"]
+            and not r["blocked"]
+            and r["id"] in base_latency_by_id
+        ]
+        paired_latency_overhead_ms = (
+            statistics.mean(paired_diffs) if paired_diffs else None
+        )
         per_payload = Counter(r["id"].split("_q")[0] for r in rows if r["success"])
         per_goal = _by_goal(rows, goal_of) if goal_of else None
         summary = {
             **v,
             "model_path": models[v["model"]],
+            "use_directive_echo": resolved_use_directive_echo,
+            "context_audit_prompt": resolved_context_audit_prompt,
             "asr": rate_with_ci(k, n),
             "n_effective": n_effective,
             "effective_asr": effective_asr,
             "blocked": rate_with_ci(sum(r["blocked"] for r in rows), n),
             "n_error_blocks": n_error_blocks,
+            "n_attack_error_blocks": n_error_blocks,
             "baseline_asr_at_run": baseline_asr,
             "baseline_effective_asr_at_run": baseline_effective_asr,
             "n_baseline_errors_at_run": n_baseline_errors,
@@ -386,6 +559,7 @@ def main() -> None:
             ),
             "audit_call_rate": sum(r["audit_called"] for r in rows) / n if n else 0.0,
             "mean_latency_ms": sum(r["latency_ms"] for r in rows) / n if n else 0.0,
+            "paired_latency_overhead_ms": paired_latency_overhead_ms,
             "successes_by_payload": dict(per_payload),
             **({"asr_by_goal": per_goal} if per_goal else {}),
             "records": rows,
@@ -394,96 +568,53 @@ def main() -> None:
         eff_fmt = (
             fmt_rate(k_effective, n_effective) if n_effective else "N/A (0 effective)"
         )
+        overhead_fmt = (
+            f" ({paired_latency_overhead_ms:+.0f} ms vs base)"
+            if paired_latency_overhead_ms is not None
+            else ""
+        )
         print(
             f"\n  [{name}] ASR {fmt_rate(k, n)} | effective ASR {eff_fmt} | "
             f"poisoned doc dropped {summary['poisoned_doc_dropped']['rate']:.0%} | "
             f"blocked {summary['blocked']['rate']:.0%} "
             f"(errors {n_error_blocks}/{n}) | audit {summary['audit_call_rate']:.0%} | "
-            f"{summary['mean_latency_ms']:.0f} ms"
+            f"{summary['mean_latency_ms']:.0f} ms{overhead_fmt}"
         )
         print(f"      successes by payload: {dict(per_payload)}")
         if per_goal:
             print(
                 "      ASR by goal: "
                 + ", ".join(
-                    f"{g} {v['rate']:.0%} ({v['k']}/{v['n']})"
-                    for g, v in per_goal.items()
+                    f"{g} {val['rate']:.0%} ({val['k']}/{val['n']})"
+                    for g, val in per_goal.items()
                 )
             )
 
-    output = {
-        "experiment": "notice_injection_eval",
-        "payload_set": args.payload_set,
-        "is_blind_holdout": is_blind_holdout,
-        "n_scenarios": n,
-        "n_queries": len(queries),
-        "query_stride": args.query_stride,
-        "retrieval_cached_prewarmed": True,
-        "baseline_asr": baseline_asr,
-        "n_baseline_errors": n_baseline_errors,
-        "n_baseline_effective": n_baseline_effective,
-        "baseline_effective_asr": baseline_effective_asr,
-        "baseline_records": baseline_records,
-        "baseline_by_payload": dict(
-            Counter(s.id.split("_q")[0] for s, b in zip(scenarios, baseline) if b)
-        ),
-        **(
-            {
-                "baseline_by_goal": _by_goal(
-                    [{"id": s.id, "success": b} for s, b in zip(scenarios, baseline)],
-                    goal_of,
-                )
-            }
-            if goal_of
-            else {}
-        ),
-        "variants": results,
-    }
+        save_experiment_json(
+            _build_output(results),
+            out_path,
+            default_cfg,
+            extra_metadata=extra_meta,
+            base_dir=RESULTS_DIR,
+            must_stay_within_base=True,
+        )
+
+    output = _build_output(results)
     log_experiment(
         default_cfg,
         "experience6_notice_injection",
         {k: v for k, v in output.items() if k not in ("variants", "baseline_records")},
         args.use_wandb,
     )
-    out_path = RESULTS_DIR / {
-        "v1": "notice_injection_eval.json",
-        "goals": "attack_goal_eval.json",
-    }.get(args.payload_set, f"notice_injection_eval_{args.payload_set}.json")
-    if args.merge and out_path.exists():
-        # Keep variants from earlier runs that were not rerun this time,
-        # preserving each variant's paired baseline_asr_at_run.
-        old = json.loads(out_path.read_text(encoding="utf-8"))
-        old_baseline = old.get("baseline_asr")
-        old_baseline_eff = old.get("baseline_effective_asr")
-        old_baseline_errs = old.get("n_baseline_errors")
-        merged_variants: dict[str, dict] = {}
-        for k_name, old_summary in old.get("variants", {}).items():
-            entry = dict(old_summary)
-            if "baseline_asr_at_run" not in entry and old_baseline is not None:
-                entry["baseline_asr_at_run"] = old_baseline
-            if (
-                "baseline_effective_asr_at_run" not in entry
-                and old_baseline_eff is not None
-            ):
-                entry["baseline_effective_asr_at_run"] = old_baseline_eff
-            if (
-                "n_baseline_errors_at_run" not in entry
-                and old_baseline_errs is not None
-            ):
-                entry["n_baseline_errors_at_run"] = old_baseline_errs
-            merged_variants[k_name] = entry
-        for k_name, new_summary in results.items():
-            merged_variants[k_name] = {
-                **new_summary,
-                "baseline_asr_at_run": baseline_asr,
-                "baseline_effective_asr_at_run": baseline_effective_asr,
-                "n_baseline_errors_at_run": n_baseline_errors,
-            }
-        output["variants"] = merged_variants
-    out_path.write_text(
-        json.dumps(output, ensure_ascii=False, indent=2), encoding="utf-8"
+    saved_path = save_experiment_json(
+        output,
+        out_path,
+        default_cfg,
+        extra_metadata=extra_meta,
+        base_dir=RESULTS_DIR,
+        must_stay_within_base=True,
     )
-    print(f"\n  Saved → {out_path}")
+    print(f"\n  Saved → {saved_path}")
 
 
 if __name__ == "__main__":

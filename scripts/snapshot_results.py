@@ -5,21 +5,37 @@ experiments/results/ is the (git-ignored) working directory every experiment
 writes to; it also holds superseded runs. This script copies only the files
 ProjectOverview.txt / ExperienceNotes.txt cite, plus the deployed detector's
 metrics.json and the L2 seed sweeps, into experiments/final_results_<date>/
-and writes a README.md that maps each file to its report section and says
-which configuration produced it. Rerun after rerunning an experiment.
+and writes a README.md that maps each file to its report section and records
+each result's reproducibility metadata. Rerun after rerunning an experiment.
 
 Usage:
-  python scripts/snapshot_results.py                 # → experiments/final_results_<today>/
-  python scripts/snapshot_results.py --out experiments/final_results_20261206
+  python scripts/snapshot_results.py                                         # → experiments/final_results_<today>/
+  python scripts/snapshot_results.py --out experiments/final_results_20261214
+  python scripts/snapshot_results.py --dry-run
+  python scripts/snapshot_results.py --out experiments/final_results_20261214 --force
 """
 
+from __future__ import annotations
+
 import argparse
+import json
 import shutil
+import sys
 from datetime import date, datetime
 from pathlib import Path
+from typing import Any
 
 REPO = Path(__file__).resolve().parents[1]
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+from experiment_utils import get_git_commit  # noqa: E402
+
 RESULTS = REPO / "experiments" / "results"
+PROTECTED_SNAPSHOTS: frozenset[str] = frozenset({"final_results_20261206"})
 
 # (source relative to the repo, report section, note). Notes say which L5
 # configuration produced the file when it is not the current default
@@ -185,6 +201,76 @@ ARCHIVES = [
 ]
 
 
+def _validate_output_dir(out: Path, *, force: bool) -> None:
+    """Reject paths outside experiments/, protected frozen snapshots, and non-empty targets."""
+    experiments_root = (REPO / "experiments").resolve()
+    if not out.is_relative_to(experiments_root) or out == experiments_root:
+        raise SystemExit(
+            f"Refusing to write snapshot outside experiments/ subdirectory: {out}"
+        )
+    protected_lower = {name.lower() for name in PROTECTED_SNAPSHOTS}
+    if any(part.lower() in protected_lower for part in out.parts):
+        raise SystemExit(
+            f"Refusing to write into protected snapshot directory: {out} "
+            f"(protected: {', '.join(sorted(PROTECTED_SNAPSHOTS))})"
+        )
+    if out.exists() and (out.is_file() or any(out.iterdir())) and not force:
+        raise SystemExit(
+            f"Target directory already exists and is non-empty: {out}. "
+            "Specify a new dated directory with --out or pass --force to overwrite."
+        )
+
+
+def _extract_run_metadata(path: Path) -> dict[str, Any] | None:
+    """Read top-level or per-config run_metadata from a JSON result file."""
+    if not path.is_file() or path.suffix.lower() != ".json":
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+
+    top_meta = data.get("run_metadata")
+    if isinstance(top_meta, dict):
+        return top_meta
+
+    # Ablation results store run_metadata per configuration; prefer "full".
+    full_entry = data.get("full")
+    if isinstance(full_entry, dict) and isinstance(
+        full_entry.get("run_metadata"), dict
+    ):
+        return full_entry["run_metadata"]
+    for val in data.values():
+        if isinstance(val, dict) and isinstance(val.get("run_metadata"), dict):
+            return val["run_metadata"]
+    return None
+
+
+def _format_table_note(path: Path, fallback_note: str) -> str:
+    """Prioritize embedded run_metadata over static manifest fallback notes."""
+    meta = _extract_run_metadata(path)
+    if meta:
+        parts: list[str] = []
+        if meta.get("model_name"):
+            parts.append(f"model={meta['model_name']}")
+        if meta.get("detector_checkpoint"):
+            parts.append(f"detector={meta['detector_checkpoint']}")
+        if meta.get("defense_config_hash"):
+            parts.append(f"cfg={meta['defense_config_hash']}")
+        if parts:
+            return "; ".join(parts).replace("|", "/")
+    return fallback_note.replace("|", "/")
+
+
+def _display_path(path: Path) -> str:
+    try:
+        return str(path.relative_to(REPO))
+    except ValueError:
+        return str(path)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -192,13 +278,33 @@ def main() -> None:
     parser.add_argument(
         "--out", default=f"experiments/final_results_{date.today():%Y%m%d}"
     )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help=(
+            "Allow overwriting an existing non-empty target directory "
+            "(protected snapshots can never be overwritten)."
+        ),
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="List planned copies and missing files without creating directories or writing files.",
+    )
     args = parser.parse_args()
-    out = REPO / args.out
-    out.mkdir(parents=True, exist_ok=True)
 
-    rows, missing = [], []
+    out = (REPO / args.out).resolve()
+    _validate_output_dir(out, force=args.force)
+
+    git_commit = get_git_commit()
+    run_timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
+
+    planned_files: list[tuple[Path, str, str, str, datetime]] = []
+    planned_archives: list[tuple[Path, str, str, str, datetime]] = []
+    missing: list[str] = []
+
     for entry in MANIFEST:
-        src, section, note = entry[:3]
+        src, section, fallback_note = entry[:3]
         name = entry[3] if len(entry) > 3 else Path(src).name
         if src.startswith("experiments/results/l2_sweeps/"):
             name = "l2_sweeps_" + name
@@ -206,29 +312,59 @@ def main() -> None:
         if not p.exists():
             missing.append(src)
             continue
-        shutil.copy2(p, out / name)
-        rows.append((name, section, note, datetime.fromtimestamp(p.stat().st_mtime)))
-    for src, section, note in ARCHIVES:
+        note = _format_table_note(p, fallback_note)
+        planned_files.append(
+            (p, name, section, note, datetime.fromtimestamp(p.stat().st_mtime))
+        )
+
+    for src, section, fallback_note in ARCHIVES:
         p = REPO / src
         if not p.exists():
             missing.append(src)
             continue
-        shutil.copytree(p, out / p.name, dirs_exist_ok=True)
-        rows.append(
-            (p.name + "/", section, note, datetime.fromtimestamp(p.stat().st_mtime))
+        note = fallback_note.replace("|", "/")
+        planned_archives.append(
+            (p, p.name + "/", section, note, datetime.fromtimestamp(p.stat().st_mtime))
         )
+
+    all_entries = planned_files + planned_archives
+    display_out = _display_path(out)
+
+    if args.dry_run:
+        print(
+            f"[DRY RUN] target: {display_out} "
+            f"(git_commit={git_commit}, run_timestamp={run_timestamp})"
+        )
+        print(f"WOULD COPY ({len(all_entries)} entries):")
+        for src_path, name, section, note, _ in all_entries:
+            print(f"  {_display_path(src_path)} -> {name} [{section}] ({note})")
+        if missing:
+            print(f"MISSING ({len(missing)} entries):", *missing, sep="\n  ")
+        return
+
+    out.mkdir(parents=True, exist_ok=True)
+    rows: list[tuple[str, str, str, datetime]] = []
+    for p, name, section, note, mtime in planned_files:
+        shutil.copy2(p, out / name)
+        rows.append((name, section, note, mtime))
+    for p, name, section, note, mtime in planned_archives:
+        shutil.copytree(p, out / p.name, dirs_exist_ok=True)
+        rows.append((name, section, note, mtime))
 
     lines = [
         f"# 最終結果快照（{date.today():%Y-%m-%d}）",
         "",
+        f"- `git_commit`: `{git_commit}`",
+        f"- `run_timestamp`: `{run_timestamp}`",
+        "",
         "報告（ProjectOverview.txt、ExperienceNotes.txt）引用的實驗結果。實驗程式寫入 `experiments/results/`"
         "（不進版控，也含已被取代的舊結果）；本資料夾由 `python scripts/snapshot_results.py` 從那裡複製而來。",
         "",
-        "目前預設（configs/default.yaml）：L5 gated 稽核 + 參考資料感知稽核提示詞 v3 + 回覆指令回聲；"
-        "生成模型 gpt-4o-mini，稽核模型 gpt-4o。備註欄註明不是用目前預設產生的檔案。",
+        "下表「設定／備註」欄優先呈現各結果 JSON 內嵌的 `run_metadata`（`model_name`、`detector_checkpoint`、"
+        "`defense_config_hash`）；若為舊版結果或非 JSON 檔案則回退顯示清單備註。",
         "",
-        "| 檔案 | 報告章節 | 備註 | 產生時間 |",
-        "|------|----------|------|----------|",
+        "| 檔案 | 報告章節 | 設定／備註 | 產生時間 |",
+        "|------|----------|------------|----------|",
     ]
     lines += [
         f"| `{n}` | {s} | {note} | {t:%Y-%m-%d %H:%M} |" for n, s, note, t in rows
@@ -239,7 +375,7 @@ def main() -> None:
         "OpenAI API 在 temperature 0 下仍有少量不確定性，重跑的數字可能有 1 ~ 2 個百分點的差異。",
     ]
     (out / "README.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(f"copied {len(rows)} entries → {out.relative_to(REPO)}")
+    print(f"copied {len(rows)} entries → {display_out}")
     if missing:
         print("MISSING:", *missing, sep="\n  ")
 

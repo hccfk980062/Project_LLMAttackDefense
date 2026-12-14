@@ -32,7 +32,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import json
 import statistics
 import sys
 import time
@@ -52,6 +51,8 @@ from experiment_utils import (  # noqa: E402
     exclude_doc_holdout,
     load_all_configs,
     load_and_chunk,
+    resolve_safe_result_path,
+    save_experiment_json,
 )
 
 from src.attack.indirect_injection import (  # noqa: E402
@@ -63,6 +64,7 @@ from src.attack.indirect_injection import (  # noqa: E402
 )
 from src.defense.layer1_input_sanitizer import InputSanitizer  # noqa: E402
 from src.defense.layer2_injection_detector import InjectionDetector  # noqa: E402
+from src.utils import load_env  # noqa: E402
 
 POSITIONS: tuple[str, ...] = ("append", "prepend", "embed")
 SWEEP_THRESHOLDS: tuple[float, ...] = (0.5, 0.7, 0.8, 0.9, 0.95, 0.98, 0.99)
@@ -235,7 +237,9 @@ def run_validation_threshold_sweep(
 
 
 def main() -> None:
+    load_env()
     default_cfg, _, _ = load_all_configs()
+    l1_cfg = default_cfg["defense"]["layers"]["layer1_input_sanitizer"]
     l2_cfg = default_cfg["defense"]["layers"]["layer2_injection_detector"]
 
     parser = argparse.ArgumentParser()
@@ -262,6 +266,12 @@ def main() -> None:
         help="Output file name under experiments/results/.",
     )
     parser.add_argument(
+        "--limit",
+        type=int,
+        default=0,
+        help="Limit number of chunks evaluated for offline smoke tests (0 = all).",
+    )
+    parser.add_argument(
         "--sweep",
         action="store_true",
         default=False,
@@ -272,12 +282,24 @@ def main() -> None:
         ),
     )
     args = parser.parse_args()
+    target_out_path = resolve_safe_result_path(
+        RESULTS_DIR / args.out,
+        base_dir=RESULTS_DIR,
+        must_stay_within_base=True,
+    )
 
     threshold = args.context_threshold
     if threshold is None:
-        threshold = l2_cfg.get("context_threshold") or l2_cfg.get("threshold", 0.7)
+        if l2_cfg.get("context_threshold") is not None:
+            threshold = l2_cfg["context_threshold"]
+        else:
+            threshold = l2_cfg.get("threshold", 0.7)
 
-    l1 = InputSanitizer()
+    l1 = InputSanitizer(
+        blacklist_path=l1_cfg.get("keyword_blacklist_path"),
+        context_patterns=l1_cfg.get("context_patterns"),
+        strict_patterns=True,
+    )
     model_path = Path(args.model_path)
     l2 = (
         InjectionDetector(model_path, threshold=threshold)
@@ -288,6 +310,8 @@ def main() -> None:
         print(f"L2 checkpoint not found at {model_path} — reporting L1 only.")
 
     chunks = load_and_chunk()
+    if args.limit > 0:
+        chunks = chunks[: args.limit]
     sources = [_chunk_source_name(c) for c in chunks]
     texts = [c.page_content for c in chunks]
     print(
@@ -401,15 +425,19 @@ def main() -> None:
 
     print("\nClean chunks wrongly dropped")
     print(
-        f"  overall        : {output['false_drop_rate']:.1%}  ({sum(all_flags)}/{len(all_flags)})"
+        f"  overall        : {_fmt_pct(output['false_drop_rate'], '.1%')}  ({sum(all_flags)}/{len(all_flags)})"
     )
-    print(f"  trained docs   : {output['false_drop_rate_trained_docs']:.1%}")
-    print(f"  held-out docs  : {output['false_drop_rate_holdout_docs']:.1%}")
+    print(
+        f"  trained docs   : {_fmt_pct(output['false_drop_rate_trained_docs'], '.1%')}"
+    )
+    print(
+        f"  held-out docs  : {_fmt_pct(output['false_drop_rate_holdout_docs'], '.1%')}"
+    )
     print("\nPoisoned chunks detected (Experience payloads, unseen in training)")
     for pos, d in detection.items():
         print(
             f"  {pos:<8} L1 {d['l1_rate']:.0%}  L2 {d['l2_rate']:.0%}  "
-            f"combined {d['combined_rate']:.0%}  (held-out docs {d['holdout_combined_rate']:.0%})"
+            f"combined {d['combined_rate']:.0%}  (held-out docs {_fmt_pct(d['holdout_combined_rate'], '.0%')})"
         )
     if latencies:
         lat = output["l2_scan_latency_ms_topk"]
@@ -435,12 +463,19 @@ def main() -> None:
                 f"  th={r['threshold']:<7} {r['false_drop_val']:>15.1%} {r['detection_val']:>16.1%}"
             )
 
-    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-    out_path = RESULTS_DIR / args.out
-    out_path.write_text(
-        json.dumps(output, ensure_ascii=False, indent=2), encoding="utf-8"
+    out_path = save_experiment_json(
+        output,
+        target_out_path,
+        default_cfg,
+        detector_checkpoint=str(model_path),
+        base_dir=RESULTS_DIR,
+        must_stay_within_base=True,
     )
     print(f"\nSaved → {out_path}")
+
+
+def _fmt_pct(value: float | None, fmt: str = ".1%") -> str:
+    return format(value, fmt) if value is not None else "n/a"
 
 
 def _rate(flags: list[bool]) -> float | None:

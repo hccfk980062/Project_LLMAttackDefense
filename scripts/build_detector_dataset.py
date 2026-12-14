@@ -41,10 +41,13 @@ import re
 import sys
 import unicodedata
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from experiment_utils import get_git_commit, resolve_safe_result_path
 from src.attack.attack_types import AttackSample
 from src.attack.generators import generate_samples
 from src.attack.indirect_injection import (
@@ -989,7 +992,13 @@ def main() -> None:
     args = parser.parse_args()
 
     rng = random.Random(args.seed)
-    out_dir = Path(args.out_dir)
+    repo_root = Path(__file__).resolve().parent.parent
+    out_dir = resolve_safe_result_path(
+        args.out_dir,
+        base_dir=repo_root / "data" / "processed",
+        must_stay_within_base=True,
+        allow_temp_dir=True,
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
 
     attack_cfg = load_config(args.attack_config)
@@ -1198,6 +1207,9 @@ def main() -> None:
         "include_external": args.include_external,
         "target_per_class": args.target_per_class,
         "seed": args.seed,
+        "git_commit": get_git_commit(),
+        "run_timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "attack_config": args.attack_config,
         "attacks_by_type": dict(Counter(r["attack_type"] for r in mal_records)),
         "attacks_by_source": dict(Counter(r["source"] for r in mal_records)),
         "benign_by_language": dict(Counter(r["language"] for r in ben_records)),

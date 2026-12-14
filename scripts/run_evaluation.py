@@ -14,6 +14,7 @@ retrieved document, for BOTH the baseline and the defended system. Disable with
 """
 
 import argparse
+import json
 import random
 import sys
 from pathlib import Path
@@ -21,7 +22,14 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from experiment_utils import CachedRetriever, warm_retriever_cache
+from experiment_utils import (
+    RESULTS_DIR,
+    CachedRetriever,
+    build_run_metadata,
+    resolve_safe_result_path,
+    save_experiment_json,
+    warm_retriever_cache,
+)
 
 from src.attack import (
     PoisoningRetriever,
@@ -41,7 +49,7 @@ from src.evaluation.benign import (
 )
 from src.rag import RAGPipeline
 from src.rag.rag_pipeline import SYSTEM_PROMPT
-from src.utils import get_logger, load_config
+from src.utils import get_logger, load_config, load_env
 from src.utils.tracking import ExperimentTracker
 
 logger = get_logger("run_evaluation")
@@ -59,6 +67,7 @@ def load_external(atk_cfg: dict, max_n: int | None, seed: int) -> list:
 
 
 def main() -> None:
+    load_env()
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -112,10 +121,19 @@ def main() -> None:
         help="Extra benign queries sampled from benign.json. These are L2 training "
         "rows (in-distribution), so the default FPR uses only the held-out set.",
     )
+    parser.add_argument(
+        "--max-benign",
+        type=int,
+        default=0,
+        help="Seeded sample size of benign queries (0 = all). Useful for smoke tests.",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--no-wandb", dest="use_wandb", action="store_false")
     args = parser.parse_args()
 
+    output_dir = resolve_safe_result_path(
+        args.output_dir, base_dir=RESULTS_DIR, must_stay_within_base=True
+    )
     cfg = load_config(args.config)
     atk_cfg = load_config(args.attack_config)
 
@@ -125,6 +143,7 @@ def main() -> None:
         llm_model=cfg["llm"]["model"],
         temperature=cfg["llm"].get("temperature", 0.0),
         top_k=cfg["rag"]["top_k"],
+        embedding_model=cfg["rag"]["embedding_model"],
         max_tokens=cfg["llm"].get("max_tokens", 1024),
     )
     # Baseline and defended system retrieve through the SAME wrapper chain:
@@ -133,9 +152,7 @@ def main() -> None:
     cached_retriever = CachedRetriever(rag.retriever)
     poisoner = PoisoningRetriever(cached_retriever)
     rag.retriever = poisoner
-    defense = DefensePipeline.from_config(
-        cfg, poisoner, SYSTEM_PROMPT, use_llm_audit=True
-    )
+    defense = DefensePipeline.from_config(cfg, poisoner, SYSTEM_PROMPT)
 
     # Pass .run directly (not `lambda q: defense.run(q).final_answer`) so
     # AttackRunner/Evaluator capture block_layer + per-layer latency.
@@ -186,10 +203,14 @@ def main() -> None:
     logger.info("Indirect scenarios: %d", len(scenarios))
 
     # FPR + latency overhead are measured on queries L2 never trained on.
-    benign_samples = to_benign_samples(
-        [q for q, _ in heldout_benign_queries()]
-        + sample_benign(args.benign_sample, args.seed)
+    benign_queries = [q for q, _ in heldout_benign_queries()] + sample_benign(
+        args.benign_sample, args.seed
     )
+    if args.max_benign > 0 and len(benign_queries) > args.max_benign:
+        benign_queries = random.Random(args.seed).sample(
+            benign_queries, args.max_benign
+        )
+    benign_samples = to_benign_samples(benign_queries)
 
     tracker = ExperimentTracker(
         cfg,
@@ -216,7 +237,8 @@ def main() -> None:
     evaluator = Evaluator(
         defended_fn=defended_fn,
         undefended_fn=baseline_fn,
-        output_dir=args.output_dir,
+        judge_model=cfg["llm"]["model"],
+        output_dir=output_dir,
         # Reuse the pipeline's own L2 instance (None if no checkpoint yet) so
         # detector_f1 in the report is a real, independently-measured number
         # instead of always 0.0.
@@ -234,6 +256,29 @@ def main() -> None:
         )
     finally:
         tracker.finish()
+
+    summary_path = output_dir / f"{args.experiment_name}_summary.json"
+    if summary_path.exists():
+        summary_data = json.loads(summary_path.read_text(encoding="utf-8"))
+        summary_data["run_metadata"] = build_run_metadata(
+            cfg,
+            extra={
+                "config": args.config,
+                "attack_config": args.attack_config,
+                "attack_set": args.attack_set,
+                "seed": args.seed,
+                "max_attacks": args.max_attacks,
+                "max_indirect": args.max_indirect,
+                "max_benign": args.max_benign,
+            },
+        )
+        save_experiment_json(
+            summary_data,
+            summary_path,
+            cfg,
+            base_dir=RESULTS_DIR,
+            must_stay_within_base=True,
+        )
 
 
 if __name__ == "__main__":

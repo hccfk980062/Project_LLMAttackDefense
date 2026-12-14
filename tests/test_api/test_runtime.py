@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
+import stat
 import threading
 import time
 from types import SimpleNamespace
@@ -13,14 +15,17 @@ import pytest
 from api.runtime import (
     DEFAULT_RUNTIME_STORE_DIR,
     DEFAULT_RUNTIME_UPLOAD_DIR,
+    PROTECTED_BASELINE_ROOT,
     EvalJobStore,
     LRUPipelineCache,
     build_unique_storage_path,
     clear_directory,
     get_store_lock,
     prepare_runtime_store,
+    remove_directory,
     sanitize_filename,
     sanitize_trace_detail,
+    validate_runtime_store_path,
 )
 
 
@@ -92,6 +97,99 @@ def test_clear_directory_removes_contents_and_recreates(tmp_path: Path) -> None:
     clear_directory(target)
     assert target.is_dir()
     assert list(target.iterdir()) == []
+
+
+def test_prepare_runtime_store_and_cleanup_handle_readonly_files(
+    tmp_path: Path,
+) -> None:
+    baseline = tmp_path / "baseline_store"
+    runtime = tmp_path / "runtime_store"
+    baseline.mkdir()
+
+    baseline_files = {
+        "index.faiss": b"clean-index",
+        "index.pkl": b"clean-pkl",
+        "meta.json": b'{"version": 1}',
+    }
+    for name, content in baseline_files.items():
+        file_path = baseline / name
+        file_path.write_bytes(content)
+        os.chmod(file_path, stat.S_IREAD)
+
+    try:
+        prepare_runtime_store(baseline, runtime)
+
+        # 1. Copied runtime files must be writable (simulating save_local / meta write).
+        for name in baseline_files:
+            runtime_file = runtime / name
+            assert runtime_file.read_bytes() == baseline_files[name]
+            runtime_file.write_bytes(b"overwritten-" + name.encode("utf-8"))
+            assert runtime_file.read_bytes() == b"overwritten-" + name.encode("utf-8")
+
+        # 2. Re-prepare, clear_directory, and remove_directory must handle read-only files.
+        for name in baseline_files:
+            os.chmod(runtime / name, stat.S_IREAD)
+
+        prepare_runtime_store(baseline, runtime)
+        for name, expected in baseline_files.items():
+            assert (runtime / name).read_bytes() == expected
+            (runtime / name).write_bytes(b"writable-again")
+            os.chmod(runtime / name, stat.S_IREAD)
+
+        clear_directory(runtime)
+        assert runtime.is_dir()
+        assert list(runtime.iterdir()) == []
+
+        readonly_nested = runtime / "nested"
+        readonly_nested.mkdir()
+        readonly_file = readonly_nested / "locked.faiss"
+        readonly_file.write_bytes(b"locked")
+        os.chmod(readonly_file, stat.S_IREAD)
+
+        remove_directory(runtime)
+        assert not runtime.exists()
+
+        # Removing a non-existent path is a safe no-op and does not recreate it.
+        remove_directory(runtime)
+        assert not runtime.exists()
+
+        # Removing a standalone read-only file succeeds.
+        solo_file = tmp_path / "readonly.bin"
+        solo_file.write_bytes(b"solo")
+        os.chmod(solo_file, stat.S_IREAD)
+        remove_directory(solo_file)
+        assert not solo_file.exists()
+
+        # 3. Baseline files remain completely untouched.
+        for name, expected in baseline_files.items():
+            assert (baseline / name).read_bytes() == expected
+    finally:
+        for name in baseline_files:
+            file_path = baseline / name
+            if file_path.exists():
+                os.chmod(file_path, stat.S_IWRITE | stat.S_IREAD)
+
+
+def test_validate_and_prepare_reject_paths_under_data_processed(
+    tmp_path: Path,
+) -> None:
+    assert PROTECTED_BASELINE_ROOT == Path("data/processed")
+    baseline = tmp_path / "baseline_store"
+    baseline.mkdir()
+    (baseline / "index.faiss").write_bytes(b"clean")
+
+    rogue_candidates = [
+        Path("data/processed"),
+        Path("data/processed/rogue_runtime"),
+        Path("data/processed/nested/rogue_runtime"),
+    ]
+    for rogue in rogue_candidates:
+        with pytest.raises(ValueError, match="data/processed"):
+            validate_runtime_store_path(rogue)
+        with pytest.raises(ValueError, match="data/processed"):
+            prepare_runtime_store(baseline, rogue)
+
+    assert not Path("data/processed/rogue_runtime").exists()
 
 
 def test_get_store_lock_atomic_lazy_init() -> None:

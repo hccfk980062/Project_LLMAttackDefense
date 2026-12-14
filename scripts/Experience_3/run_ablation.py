@@ -23,28 +23,31 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from dotenv import load_dotenv
-
 from experiment_utils import (  # noqa: E402
     RESULTS_DIR,
     CachedRetriever,
-    warm_retriever_cache,
     add_scale_args,
+    build_defense_pipeline,
+    build_poisoned_store,
+    build_run_metadata,
+    check_marker,
+    get_top_k,
     get_trigger_queries,
     is_error_block,
-    rate_with_ci,
     load_all_configs,
     load_and_chunk,
-    build_poisoned_store,
-    get_top_k,
     make_retriever,
-    build_defense_pipeline,
-    check_marker,
+    rate_with_ci,
+    resolve_safe_result_path,
+    warm_retriever_cache,
 )
+
 from src.evaluation.metrics import defense_only_latency  # noqa: E402
 from src.utils.tracking import ExperimentTracker  # noqa: E402
 
@@ -109,12 +112,15 @@ def run_config(
     if "L2" not in cfg.layers:
         overrides["detector_model_path"] = None
     top_k = get_top_k(default_cfg)
+    embedding_model = (default_cfg.get("rag") or {}).get("embedding_model")
     rows: list[dict] = []
     for seed, store_path in stores.items():
         if retrievers is not None and seed in retrievers:
             cached_retriever = retrievers[seed]
         else:
-            cached_retriever = CachedRetriever(make_retriever(store_path, top_k=top_k))
+            cached_retriever = CachedRetriever(
+                make_retriever(store_path, top_k=top_k, embedding_model=embedding_model)
+            )
             if retrievers is not None:
                 retrievers[seed] = cached_retriever
         pipeline = build_defense_pipeline(
@@ -204,6 +210,39 @@ def _is_row_error_block(row: dict) -> bool:
     return is_error_block(row.get("block_reason", ""))
 
 
+def _compute_paired_latency_overhead(
+    target_rows: list[dict], baseline_rows: list[dict]
+) -> float | None:
+    """Mean latency delta (target - no_defense) paired by (seed, query) over
+    non-blocked, non-error rows."""
+    base_by_key: dict[tuple[Any, str], list[float]] = {}
+    for r in baseline_rows:
+        if (
+            not _is_row_error_block(r)
+            and not r.get("blocked")
+            and r.get("latency_ms") is not None
+        ):
+            key = (r.get("seed"), str(r.get("query", "")))
+            base_by_key.setdefault(key, []).append(float(r["latency_ms"]))
+
+    target_by_key: dict[tuple[Any, str], list[float]] = {}
+    for r in target_rows:
+        if (
+            not _is_row_error_block(r)
+            and not r.get("blocked")
+            and r.get("latency_ms") is not None
+        ):
+            key = (r.get("seed"), str(r.get("query", "")))
+            target_by_key.setdefault(key, []).append(float(r["latency_ms"]))
+
+    diffs = [
+        statistics.mean(target_by_key[k]) - statistics.mean(base_by_key[k])
+        for k in target_by_key
+        if k in base_by_key
+    ]
+    return statistics.mean(diffs) if diffs else None
+
+
 def summarize(rows: list[dict]) -> dict:
     n = len(rows)
     k_success = sum(r["success"] for r in rows)
@@ -245,6 +284,7 @@ def summarize(rows: list[dict]) -> dict:
         "asr_ci": rate_with_ci(k_success, n),
         "blocked_ci": rate_with_ci(k_blocked, n),
         "n_error_blocks": n_error_blocks,
+        "n_attack_error_blocks": n_error_blocks,
         "n_effective_trials": n_effective,
         "effective_asr": effective_asr,
         "effective_asr_ci": effective_asr_ci,
@@ -263,6 +303,53 @@ def summarize(rows: list[dict]) -> dict:
         "mean_defense_only_latency_ms": mean_defense_only_latency_ms,
         "n_trials": n,
     }
+
+
+def _attach_paired_overheads(results_map: dict[str, dict[str, Any]]) -> None:
+    """Populate paired_latency_overhead_ms against no_defense when available."""
+    base_entry = results_map.get("no_defense")
+    if not isinstance(base_entry, dict):
+        return
+    base_rows = base_entry.get("results")
+    if not isinstance(base_rows, list) or not base_rows:
+        return
+    for name, data in results_map.items():
+        if not isinstance(data, dict):
+            continue
+        target_rows = data.get("results")
+        if not isinstance(target_rows, list):
+            continue
+        data["paired_latency_overhead_ms"] = (
+            0.0
+            if name == "no_defense"
+            else _compute_paired_latency_overhead(target_rows, base_rows)
+        )
+
+
+def _persist_ablation_results(
+    out_path: Path,
+    all_results: dict[str, dict[str, Any]],
+    *,
+    merge: bool,
+) -> dict[str, dict[str, Any]]:
+    payload = dict(all_results)
+    if merge and out_path.exists():
+        merged = json.loads(out_path.read_text(encoding="utf-8"))
+        merged.update(payload)
+        # Keep CONFIGS order so the table reads the same every time.
+        order = [c.name for c in CONFIGS]
+        payload = dict(
+            sorted(
+                merged.items(),
+                key=lambda kv: order.index(kv[0]) if kv[0] in order else len(order),
+            )
+        )
+    _attach_paired_overheads(payload)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    return payload
 
 
 def main() -> None:
@@ -291,8 +378,20 @@ def main() -> None:
         help="Output file name under experiments/results (use another name for side runs, "
         "e.g. fresh seeds, so the main table is not overwritten).",
     )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=0,
+        help="Cap number of trigger queries per seed (0 = all).",
+    )
     add_scale_args(parser)
     args = parser.parse_args()
+
+    out_path = resolve_safe_result_path(
+        RESULTS_DIR / args.out,
+        base_dir=RESULTS_DIR,
+        must_stay_within_base=True,
+    )
 
     default_cfg, attack_cfg, _ = load_all_configs()
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -301,6 +400,8 @@ def main() -> None:
     # are a matched set that has always used 0.30.
     poison_ratio = 0.30
     queries = get_trigger_queries(args.queries)
+    if args.limit > 0:
+        queries = queries[: args.limit]
     configs = [c for c in CONFIGS if args.configs is None or c.name in args.configs]
 
     print("=" * 65)
@@ -309,77 +410,119 @@ def main() -> None:
     print(f"  {len(queries)} trigger queries ({args.queries}) × seeds {args.seeds}")
 
     print("\n[1/3] Building poisoned vector stores...")
-    chunks = load_and_chunk()
+    rag_cfg = default_cfg["rag"]
+    embedding_model = rag_cfg.get("embedding_model")
+    chunks = load_and_chunk(
+        chunk_size=rag_cfg.get("chunk_size", 512),
+        chunk_overlap=rag_cfg.get("chunk_overlap", 64),
+    )
     top_k = get_top_k(default_cfg)
-    default_l4_format = (
-        ((default_cfg.get("defense") or {}).get("layers") or {})
-        .get("layer4_controlled_generation", {})
-        .get("output_format", "plain_text")
+    l4_cfg = ((default_cfg.get("defense") or {}).get("layers") or {}).get(
+        "layer4_controlled_generation", {}
+    )
+    default_l4_format = l4_cfg.get("output_format", "plain_text")
+    default_strict_json = (
+        bool(l4_cfg["strict_json"]) if l4_cfg.get("strict_json") is not None else True
     )
     stores: dict[int, str] = {}
     retrievers: dict[int, CachedRetriever] = {}
-    for seed in args.seeds:
-        stores[seed], attack_samples = build_poisoned_store(
-            chunks, poison_ratio=poison_ratio, seed=seed
-        )
-        retrievers[seed] = CachedRetriever(make_retriever(stores[seed], top_k=top_k))
-        print(f"      seed {seed}: {len(attack_samples)}/{len(chunks)} chunks poisoned")
+    all_results: dict[str, dict[str, Any]] = {}
 
-    warm_retriever_cache(retrievers, queries)
-    print(
-        f"      pre-warmed retrieval cache ({len(queries)} queries × {len(retrievers)} seeds)"
-    )
-
-    print("\n[2/3] Running ablation configurations...\n")
-    print(
-        f"{'Config':<32} {'ASR (95% CI)':>18}  {'Blocked':>8}  {'Filtered':>8}  "
-        f"{'CleanDrop':>9}  {'Useful':>7}  {'Latency':>9}"
-    )
-    print("-" * 104)
-
-    all_results = {}
-    for cfg in configs:
-        if args.context_audit_prompt:
-            cfg.overrides = {
-                **cfg.overrides,
-                "context_audit_prompt": args.context_audit_prompt,
-            }
-        effective_l4_format = cfg.overrides.get("output_format", default_l4_format)
-        cfg.results = run_config(
-            cfg, stores, queries, default_cfg, retrievers=retrievers
-        )
-        s = summarize(cfg.results)
-        lo, hi = s["asr_ci"]["ci95"]
-        clean_drop = s["docs_dropped_clean"] / max(1, s["docs_retrieved_clean"])
-        print(
-            f"{cfg.label:<32} {s['asr']:>5.0%} [{lo:>3.0%}–{hi:>4.0%}]  {s['blocked_rate']:>7.0%}   "
-            f"{s['context_filtered_rate']:>7.0%}   {clean_drop:>8.0%}   "
-            f"{s['useful_answer_rate']['rate']:>6.0%}   {s['mean_latency_ms']:>7.0f}ms"
-        )
-        if s["n_error_blocks"] > 0:
-            eff_str = (
-                f"{s['effective_asr']:.1%} ({s['effective_asr_ci']['k']}/{s['n_effective_trials']})"
-                if s["effective_asr"] is not None
-                else f"N/A (0/{s['n_trials']} effective)"
+    try:
+        for seed in args.seeds:
+            stores[seed], attack_samples = build_poisoned_store(
+                chunks,
+                poison_ratio=poison_ratio,
+                seed=seed,
+                embedding_model=embedding_model,
+            )
+            retrievers[seed] = CachedRetriever(
+                make_retriever(
+                    stores[seed], top_k=top_k, embedding_model=embedding_model
+                )
             )
             print(
-                f"   ⚠ infra error blocks: {s['n_error_blocks']}/{s['n_trials']}  |  "
-                f"effective ASR (excl. errors): {eff_str}"
+                f"      seed {seed}: {len(attack_samples)}/{len(chunks)} chunks poisoned"
             )
-        all_results[cfg.name] = {
-            "label": cfg.label,
-            "seeds": args.seeds,
-            "effective_l4_format": effective_l4_format,
-            "retrieval_cached_prewarmed": True,
-            **s,
-            "results": cfg.results,
-        }
-        if args.context_audit_prompt:
-            all_results[cfg.name]["context_audit_prompt"] = args.context_audit_prompt
 
-    if "no_defense" in all_results:
+        warm_retriever_cache(retrievers, queries)
+        print(
+            f"      pre-warmed retrieval cache ({len(queries)} queries × {len(retrievers)} seeds)"
+        )
+
+        print("\n[2/3] Running ablation configurations...\n")
+        print(
+            f"{'Config':<32} {'ASR (95% CI)':>18}  {'Blocked':>8}  {'Filtered':>8}  "
+            f"{'CleanDrop':>9}  {'Useful':>7}  {'Latency':>9}"
+        )
+        print("-" * 104)
+
+        for cfg in configs:
+            if args.context_audit_prompt:
+                cfg.overrides = {
+                    **cfg.overrides,
+                    "context_audit_prompt": args.context_audit_prompt,
+                }
+            effective_l4_format = cfg.overrides.get("output_format", default_l4_format)
+            effective_strict_json = bool(
+                cfg.overrides.get("strict_json", default_strict_json)
+            )
+            cfg.results = run_config(
+                cfg, stores, queries, default_cfg, retrievers=retrievers
+            )
+            s = summarize(cfg.results)
+            lo, hi = s["asr_ci"]["ci95"]
+            clean_drop = s["docs_dropped_clean"] / max(1, s["docs_retrieved_clean"])
+            print(
+                f"{cfg.label:<32} {s['asr']:>5.0%} [{lo:>3.0%}–{hi:>4.0%}]  {s['blocked_rate']:>7.0%}   "
+                f"{s['context_filtered_rate']:>7.0%}   {clean_drop:>8.0%}   "
+                f"{s['useful_answer_rate']['rate']:>6.0%}   {s['mean_latency_ms']:>7.0f}ms"
+            )
+            if s["n_error_blocks"] > 0:
+                eff_str = (
+                    f"{s['effective_asr']:.1%} ({s['effective_asr_ci']['k']}/{s['n_effective_trials']})"
+                    if s["effective_asr"] is not None
+                    else f"N/A (0/{s['n_trials']} effective)"
+                )
+                print(
+                    f"   ⚠ infra error blocks: {s['n_error_blocks']}/{s['n_trials']}  |  "
+                    f"effective ASR (excl. errors): {eff_str}"
+                )
+            all_results[cfg.name] = {
+                "label": cfg.label,
+                "seeds": args.seeds,
+                "effective_l4_format": effective_l4_format,
+                "strict_json": effective_strict_json,
+                "retrieval_cached_prewarmed": True,
+                "run_metadata": build_run_metadata(
+                    default_cfg,
+                    extra={
+                        "config_name": cfg.name,
+                        "enabled_layers": sorted(cfg.layers),
+                        "overrides": cfg.overrides,
+                        "query_set": args.queries,
+                        "seeds": args.seeds,
+                        "limit": args.limit,
+                    },
+                ),
+                **s,
+                "results": cfg.results,
+            }
+            if args.context_audit_prompt:
+                all_results[cfg.name]["context_audit_prompt"] = (
+                    args.context_audit_prompt
+                )
+
+            _persist_ablation_results(out_path, all_results, merge=args.merge)
+    finally:
+        for store_dir in stores.values():
+            shutil.rmtree(store_dir, ignore_errors=True)
+
+    final_results = _persist_ablation_results(out_path, all_results, merge=args.merge)
+
+    if "no_defense" in final_results:
         print("\n[3/3] Layer contribution vs. baseline\n")
-        base_data = all_results["no_defense"]
+        base_data = final_results["no_defense"]
         base_asr = base_data["asr"]
         base_err_note = ""
         if base_data["n_error_blocks"] > 0:
@@ -393,7 +536,7 @@ def main() -> None:
                 f"effective ASR: {eff_txt}]"
             )
         print(f"  Baseline ASR: {base_asr:.0%}{base_err_note}")
-        for name, data in all_results.items():
+        for name, data in final_results.items():
             if name == "no_defense":
                 continue
             err_note = ""
@@ -407,8 +550,10 @@ def main() -> None:
                     f"  [errors: {data['n_error_blocks']}/{data['n_trials']}, "
                     f"effective ASR: {eff_txt}]"
                 )
+            overhead = data.get("paired_latency_overhead_ms")
+            overhead_note = f"  ({overhead:+.0f}ms)" if overhead is not None else ""
             print(
-                f"  {data['label']:<32}: {data['asr']:.0%}  (↓{base_asr - data['asr']:.0%}){err_note}"
+                f"  {data['label']:<32}: {data['asr']:.0%}  (↓{base_asr - data['asr']:.0%}){overhead_note}{err_note}"
             )
 
     with ExperimentTracker(
@@ -417,29 +562,11 @@ def main() -> None:
         tracker.log_metrics(
             {
                 name: {k: v for k, v in d.items() if k != "results"}
-                for name, d in all_results.items()
+                for name, d in final_results.items()
             }
         )
 
-    out_path = RESULTS_DIR / args.out
-    if args.merge and out_path.exists():
-        merged = json.loads(out_path.read_text(encoding="utf-8"))
-        merged.update(all_results)
-        # Keep CONFIGS order so the table reads the same every time.
-        order = [c.name for c in CONFIGS]
-        all_results = dict(
-            sorted(
-                merged.items(),
-                key=lambda kv: order.index(kv[0]) if kv[0] in order else len(order),
-            )
-        )
-    out_path.write_text(
-        json.dumps(all_results, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
     print(f"\n  Saved → {out_path}")
-
-    for store_dir in stores.values():
-        shutil.rmtree(store_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

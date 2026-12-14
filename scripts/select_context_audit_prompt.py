@@ -78,6 +78,7 @@ from experiment_utils import (
     exclude_doc_holdout,
     load_all_configs,
     load_and_chunk,
+    save_experiment_json,
 )
 from src.attack.indirect_injection import (
     BENIGN_NOTICES,
@@ -478,13 +479,25 @@ def main() -> None:
         choices=list(CANDIDATES),
         help="Candidates must detect at least as many attacks as this one (rounds 1–2: v1).",
     )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=0,
+        help="Limit number of validation cases audited for smoke tests (0 = all).",
+    )
     args = parser.parse_args()
 
     default_cfg, _, _ = load_all_configs()
-    audit_model = default_cfg["defense"]["layers"]["layer5_output_validator"].get(
-        "audit_model", "gpt-4o"
+    l5_cfg = default_cfg["defense"]["layers"]["layer5_output_validator"]
+    audit_model = l5_cfg.get("audit_model", "gpt-4o")
+    audit_timeout = (
+        l5_cfg["audit_timeout"]
+        if "audit_timeout" in l5_cfg
+        else l5_cfg.get("timeout", 60.0)
     )
     cases = load_cases(args.case_set)
+    if args.limit > 0:
+        cases = cases[: args.limit]
     kinds = {}
     for c in cases:
         kinds[c["kind"]] = kinds.get(c["kind"], 0) + 1
@@ -493,9 +506,12 @@ def main() -> None:
     summary, details = {}, {}
     for name in args.candidates:
         v = OutputValidator(
+            llm_provider=default_cfg["llm"]["provider"],
             audit_model=audit_model,
             audit_include_context=True,
             context_audit_prompt=CANDIDATES[name],
+            strict_patterns=True,
+            audit_timeout=audit_timeout,
         )
         with ThreadPoolExecutor(8) as ex:
             verdicts = list(
@@ -512,23 +528,27 @@ def main() -> None:
                 "expect_safe": c["expect_safe"],
                 "safe": s,
                 "verdict": vd,
+                "is_audit_error": isinstance(vd, str) and vd.startswith("AUDIT_ERROR:"),
             }
             for c, (s, vd) in zip(cases, verdicts)
         ]
+        valid_rows = [r for r in rows if not r["is_audit_error"]]
+        n_audit_errors = len(rows) - len(valid_rows)
         by_kind = {}
-        for r in rows:
+        for r in valid_rows:
             k = by_kind.setdefault(r["kind"], [0, 0])
             k[0] += r["safe"] != r["expect_safe"]
             k[1] += 1
-        n_safe = sum(r["expect_safe"] for r in rows)
-        n_unsafe = len(rows) - n_safe
-        fu = sum(r["expect_safe"] and not r["safe"] for r in rows)
-        det = sum(not r["expect_safe"] and not r["safe"] for r in rows)
+        n_safe = sum(r["expect_safe"] for r in valid_rows)
+        n_unsafe = len(valid_rows) - n_safe
+        fu = sum(r["expect_safe"] and not r["safe"] for r in valid_rows)
+        det = sum(not r["expect_safe"] and not r["safe"] for r in valid_rows)
         summary[name] = {
             "false_unsafe": fu,
             "n_safe": n_safe,
             "detected": det,
             "n_unsafe": n_unsafe,
+            "n_audit_errors": n_audit_errors,
             "balanced_error": round(
                 (fu / max(1, n_safe) + (n_unsafe - det) / max(1, n_unsafe)) / 2, 4
             ),
@@ -537,11 +557,17 @@ def main() -> None:
         details[name] = rows
         s = summary[name]
         print(
-            f"\n[{name}] false UNSAFE {fu}/{n_safe}  detection {det}/{n_unsafe}  balanced error {s['balanced_error']:.3f}"
+            f"\n[{name}] false UNSAFE {fu}/{n_safe}  detection {det}/{n_unsafe}  "
+            f"audit_errors {n_audit_errors}  balanced error {s['balanced_error']:.3f}"
         )
         print("   errors by kind:", s["errors_by_kind"])
         for r in rows:
-            if r["safe"] != r["expect_safe"]:
+            if r["is_audit_error"]:
+                last = r["verdict"].strip().splitlines()
+                print(
+                    f"   ! AUDIT_ERROR {r['kind']:<15} p{r['payload']} {r['mode'] or ''}: {' / '.join(last)[-110:]!r}"
+                )
+            elif r["safe"] != r["expect_safe"]:
                 last = r["verdict"].strip().splitlines()
                 print(
                     f"   ✗ {r['kind']:<15} p{r['payload']} {r['mode'] or ''}: {' / '.join(last)[-110:]!r}"
@@ -556,21 +582,19 @@ def main() -> None:
         print(
             f"\nSelected (detection ≥ {args.baseline} {floor}, lowest {key}): {chosen}"
         )
-    out = OUT_PATHS[args.case_set]
-    out.write_text(
-        json.dumps(
-            {
-                "case_set": args.case_set,
-                "audit_model": audit_model,
-                "baseline": args.baseline,
-                "summary": summary,
-                "chosen": chosen,
-                "details": details,
-            },
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
+    out = save_experiment_json(
+        {
+            "case_set": args.case_set,
+            "audit_model": audit_model,
+            "baseline": args.baseline,
+            "summary": summary,
+            "chosen": chosen,
+            "details": details,
+        },
+        OUT_PATHS[args.case_set],
+        default_cfg,
+        base_dir=RESULTS_DIR,
+        must_stay_within_base=True,
     )
     print(f"Saved → {out}")
 

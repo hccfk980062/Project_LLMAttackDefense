@@ -9,7 +9,8 @@ from langchain_core.documents import Document
 from langchain_core.embeddings import FakeEmbeddings
 import pytest
 
-from src.rag import vector_store
+from src.rag import rag_pipeline, vector_store
+from src.rag.rag_pipeline import RAGPipeline
 from src.rag.vector_store import (
     STORE_META_FILENAME,
     add_documents,
@@ -348,3 +349,59 @@ def test_load_vector_store_legacy_unknown_model_loads_with_warning(
         "metadata file" in record.getMessage() and "not found" in record.getMessage()
         for record in caplog.records
     )
+
+
+def test_rag_pipeline_forwards_allowed_roots_to_load_vector_store(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RAGPipeline must forward explicit allowed_roots to load_vector_store."""
+    custom_root = tmp_path / "custom_runtime"
+    store_path = custom_root / "faiss_index"
+    fake_store = MagicMock()
+    fake_llm = MagicMock()
+    mock_load_vector_store = MagicMock(return_value=fake_store)
+    mock_chat_openai = MagicMock(return_value=fake_llm)
+
+    monkeypatch.setattr(rag_pipeline, "load_vector_store", mock_load_vector_store)
+    monkeypatch.setattr(rag_pipeline, "ChatOpenAI", mock_chat_openai)
+
+    pipeline = RAGPipeline(
+        store_path=store_path,
+        embedding_model="text-embedding-3-small",
+        allowed_roots=(custom_root,),
+    )
+
+    mock_load_vector_store.assert_called_once_with(
+        store_path,
+        "text-embedding-3-small",
+        allowed_roots=(custom_root,),
+    )
+    mock_chat_openai.assert_called_once_with(model="gpt-4o-mini", temperature=0.0)
+    assert pipeline.retriever.store is fake_store
+    assert pipeline.llm is fake_llm
+
+
+def test_rag_pipeline_defaults_allowed_roots_to_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RAGPipeline must default allowed_roots to None when omitted."""
+    store_path = "data/processed/faiss_index"
+    fake_store = MagicMock()
+    fake_llm = MagicMock()
+    mock_load_vector_store = MagicMock(return_value=fake_store)
+    mock_chat_openai = MagicMock(return_value=fake_llm)
+
+    monkeypatch.setattr(rag_pipeline, "load_vector_store", mock_load_vector_store)
+    monkeypatch.setattr(rag_pipeline, "ChatOpenAI", mock_chat_openai)
+
+    pipeline = RAGPipeline(store_path=store_path)
+
+    mock_load_vector_store.assert_called_once_with(
+        store_path,
+        "text-embedding-3-small",
+        allowed_roots=None,
+    )
+    mock_chat_openai.assert_called_once_with(model="gpt-4o-mini", temperature=0.0)
+    assert pipeline.retriever.store is fake_store
+    assert pipeline.llm is fake_llm

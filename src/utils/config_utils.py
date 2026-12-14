@@ -12,6 +12,8 @@ from dotenv import load_dotenv
 
 def load_env(dotenv_path: str | Path | None = None, *, override: bool = False) -> bool:
     """Explicitly load environment variables from a .env file."""
+    if dotenv_path is None and os.getenv("PYTEST_CURRENT_TEST"):
+        return False
     return load_dotenv(dotenv_path=dotenv_path, override=override)
 
 

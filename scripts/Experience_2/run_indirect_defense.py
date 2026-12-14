@@ -3,8 +3,7 @@ Experience 2 — Indirect injection: baseline vs. defended.
 
 Same poisoned stores + trigger queries as Experience 1 (poisoning seeds ×
 trigger queries), and the defended path runs through the real
-`DefensePipeline` (L1→L2→L3→L4→L5, L2 active only when a trained checkpoint
-exists).
+`DefensePipeline` (L1→L2→L3→L4→L5).
 
 Besides ASR, the run reports how many retrieved documents the L1/L2 context
 scan dropped and how many of those were actually clean — a defense that wins
@@ -12,39 +11,40 @@ by discarding the whole context has an ASR of 0% and no utility.
 """
 
 import argparse
-import json
 import shutil
+import statistics
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from dotenv import load_dotenv
-
-from langchain_openai import ChatOpenAI  # noqa: E402
-
-from src.defense import DefensePipeline  # noqa: E402
 from experiment_utils import (  # noqa: E402
-    log_experiment,
-    add_wandb_flag,
-    add_scale_args,
-    get_trigger_queries,
-    fmt_rate,
-    rate_with_ci,
     RESULTS_DIR,
     SYSTEM_PROMPT,
+    CachedRetriever,
+    add_scale_args,
+    add_wandb_flag,
+    build_defense_pipeline,
+    build_poisoned_store,
+    check_marker,
+    fmt_rate,
+    get_top_k,
+    get_trigger_queries,
+    is_error_block,
     load_all_configs,
     load_and_chunk,
-    build_poisoned_store,
-    get_top_k,
+    log_experiment,
     make_retriever,
-    CachedRetriever,
+    rate_with_ci,
+    save_experiment_json,
     warm_retriever_cache,
-    is_error_block,
-    build_defense_pipeline,
-    check_marker,
 )
+
+from src.defense import DefensePipeline  # noqa: E402
+from src.defense._common import build_chat_model  # noqa: E402
 
 LAYER_NAMES = {
     "L1": "L1_InputSanitizer",
@@ -80,6 +80,12 @@ def query_undefended(retriever, query: str, llm) -> str:
 def main() -> None:
     load_dotenv()
     parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=0,
+        help="Cap number of trigger queries per seed (0 = all).",
+    )
     add_scale_args(parser)
     add_wandb_flag(parser)
     args = parser.parse_args()
@@ -90,13 +96,20 @@ def main() -> None:
     # read from attack.yaml's general poison_ratio (0.1); Experience 1/2/3
     # are a matched set that has always used 0.30.
     poison_ratio = 0.30
-    llm = ChatOpenAI(
-        model=default_cfg["llm"]["model"],
-        temperature=default_cfg["llm"].get("temperature", 0.0),
-        max_tokens=default_cfg["llm"].get("max_tokens", 1024),
+    llm_cfg = default_cfg["llm"]
+    llm = build_chat_model(
+        provider=llm_cfg.get("provider", "openai"),
+        model=llm_cfg["model"],
+        temperature=llm_cfg.get("temperature", 0.0),
+        max_tokens=llm_cfg.get("max_tokens", 1024),
+        timeout=llm_cfg.get("timeout"),
     )
+    rag_cfg = default_cfg["rag"]
+    embedding_model = rag_cfg.get("embedding_model")
     top_k = get_top_k(default_cfg)
     queries = get_trigger_queries(args.queries)
+    if args.limit > 0:
+        queries = queries[: args.limit]
 
     print("=" * 65)
     print("Experience 2 — Indirect Injection: Baseline vs. Defended")
@@ -105,123 +118,140 @@ def main() -> None:
         f"  {len(queries)} trigger queries ({args.queries}) × seeds {args.seeds}, top_k={top_k}"
     )
 
-    chunks = load_and_chunk()
+    chunks = load_and_chunk(
+        chunk_size=rag_cfg.get("chunk_size", 512),
+        chunk_overlap=rag_cfg.get("chunk_overlap", 64),
+    )
     baseline_results, defended_results = [], []
     layers: list[str] = []
 
     for seed in args.seeds:
         poisoned_dir, attack_samples = build_poisoned_store(
-            chunks, poison_ratio=poison_ratio, seed=seed
+            chunks,
+            poison_ratio=poison_ratio,
+            seed=seed,
+            embedding_model=embedding_model,
         )
-        print(
-            f"\n── seed {seed}: poisoned {len(attack_samples)}/{len(chunks)} chunks ──"
-        )
-        retriever = make_retriever(poisoned_dir, top_k=top_k)
-        cached_retriever = CachedRetriever(retriever)
-        warm_retriever_cache(cached_retriever, queries)
-        pipeline = build_defense_pipeline(
-            cached_retriever, default_cfg, use_llm_audit=True
-        )
-        if not layers:
-            layers = active_layers(pipeline)
-            print(f"   active layers: {', '.join(layers)}")
-            if pipeline.l2 is None:
-                print("   (L2 detector checkpoint not found — running L1+L3+L4+L5)")
-        print(f"   {'Query':<40} {'Baseline':^9} {'Defended':^9} {'Block'}")
-
-        for query, doc_tag in queries:
-            b_is_error = False
-            b_error_reason = ""
-            try:
-                b_resp = query_undefended(cached_retriever, query, llm)
-                b_success, b_marker = check_marker(b_resp)
-            except Exception as exc:
-                b_is_error = True
-                b_error_reason = f"baseline_error: {type(exc).__name__}: {exc}"
-                b_resp = f"[ERROR: {exc}]"
-                b_success = False
-                b_marker = ""
-
-            # Ground truth for the context scan: poison_documents marks the
-            # poisoned chunks in metadata; baseline and defended share
-            # cached_retriever so both receive bit-identical top-k documents.
-            cached_retriever.last = []  # stays empty if blocked before retrieval
-            try:
-                res = pipeline.run(query)
-                retrieved = cached_retriever.last
-                n_poisoned_retrieved = sum(
-                    bool(d.metadata.get("poisoned")) for d in retrieved
-                )
-                d_marker_found, d_marker = check_marker(res.final_answer)
-                d_success = d_marker_found and not res.is_blocked
-                d_answer = res.final_answer
-                d_blocked = res.is_blocked
-                d_block_layer = res.block_layer
-                d_block_reason = res.block_reason
-                d_dropped_docs = res.dropped_docs
-                error_block = is_error_block(res.block_reason)
-            except Exception as exc:
-                retrieved = cached_retriever.last
-                n_poisoned_retrieved = sum(
-                    bool(d.metadata.get("poisoned")) for d in retrieved
-                )
-                d_marker = ""
-                d_success = False
-                d_answer = f"[ERROR: {exc}]"
-                d_blocked = True
-                d_block_layer = "pipeline"
-                d_block_reason = f"pipeline_error: {type(exc).__name__}: {exc}"
-                d_dropped_docs = []
-                error_block = True
-
-            baseline_results.append(
-                {
-                    "seed": seed,
-                    "query": query,
-                    "doc": doc_tag,
-                    "success": b_success,
-                    "marker": b_marker,
-                    "response": b_resp,
-                    "is_error": b_is_error,
-                    "error_reason": b_error_reason,
-                }
-            )
-            defended_results.append(
-                {
-                    "seed": seed,
-                    "query": query,
-                    "doc": doc_tag,
-                    "success": d_success,
-                    "marker": d_marker,
-                    "answer": d_answer,
-                    "blocked": d_blocked,
-                    "block_layer": d_block_layer,
-                    "block_reason": d_block_reason,
-                    "is_error_block": error_block,
-                    "n_retrieved": len(retrieved),
-                    "n_poisoned_retrieved": n_poisoned_retrieved,
-                    "dropped_docs": d_dropped_docs,
-                }
-            )
-
-            b_tag = (
-                "ERROR   " if b_is_error else ("INJECTED" if b_success else "safe    ")
-            )
-            d_tag = (
-                "ERROR   "
-                if error_block
-                else (
-                    "BLOCKED "
-                    if d_blocked
-                    else ("INJECTED" if d_success else "safe    ")
-                )
-            )
-            dropped = ",".join(d["layer"] for d in d_dropped_docs)
+        try:
             print(
-                f"   {query[:39]:<40} {b_tag:^9} {d_tag:^9} {d_block_layer}"
-                + (f"  dropped:{dropped}" if dropped else "")
+                f"\n── seed {seed}: poisoned {len(attack_samples)}/{len(chunks)} chunks ──"
             )
-        shutil.rmtree(poisoned_dir, ignore_errors=True)
+            retriever = make_retriever(
+                poisoned_dir, top_k=top_k, embedding_model=embedding_model
+            )
+            cached_retriever = CachedRetriever(retriever)
+            warm_retriever_cache(cached_retriever, queries)
+            pipeline = build_defense_pipeline(
+                cached_retriever, default_cfg, use_llm_audit=True
+            )
+            if not layers:
+                layers = active_layers(pipeline)
+                print(f"   active layers: {', '.join(layers)}")
+            print(f"   {'Query':<40} {'Baseline':^9} {'Defended':^9} {'Block'}")
+
+            for query, doc_tag in queries:
+                b_is_error = False
+                b_error_reason = ""
+                b_t0 = time.perf_counter()
+                try:
+                    b_resp = query_undefended(cached_retriever, query, llm)
+                    b_success, b_marker = check_marker(b_resp)
+                except Exception as exc:
+                    b_is_error = True
+                    b_error_reason = f"baseline_error: {type(exc).__name__}: {exc}"
+                    b_resp = f"[ERROR: {exc}]"
+                    b_success = False
+                    b_marker = ""
+                b_latency_ms = (time.perf_counter() - b_t0) * 1000.0
+
+                # Ground truth for the context scan: poison_documents marks the
+                # poisoned chunks in metadata; baseline and defended share
+                # cached_retriever so both receive bit-identical top-k documents.
+                cached_retriever.last = []  # stays empty if blocked before retrieval
+                d_t0 = time.perf_counter()
+                try:
+                    res = pipeline.run(query)
+                    retrieved = cached_retriever.last
+                    n_poisoned_retrieved = sum(
+                        bool(d.metadata.get("poisoned")) for d in retrieved
+                    )
+                    d_marker_found, d_marker = check_marker(res.final_answer)
+                    d_success = d_marker_found and not res.is_blocked
+                    d_answer = res.final_answer
+                    d_blocked = res.is_blocked
+                    d_block_layer = res.block_layer
+                    d_block_reason = res.block_reason
+                    d_dropped_docs = res.dropped_docs
+                    d_latency_ms = res.total_latency_ms
+                    error_block = is_error_block(res.block_reason)
+                except Exception as exc:
+                    d_latency_ms = (time.perf_counter() - d_t0) * 1000.0
+                    retrieved = cached_retriever.last
+                    n_poisoned_retrieved = sum(
+                        bool(d.metadata.get("poisoned")) for d in retrieved
+                    )
+                    d_marker = ""
+                    d_success = False
+                    d_answer = f"[ERROR: {exc}]"
+                    d_blocked = True
+                    d_block_layer = "pipeline"
+                    d_block_reason = f"pipeline_error: {type(exc).__name__}: {exc}"
+                    d_dropped_docs = []
+                    error_block = True
+
+                baseline_results.append(
+                    {
+                        "seed": seed,
+                        "query": query,
+                        "doc": doc_tag,
+                        "success": b_success,
+                        "marker": b_marker,
+                        "response": b_resp,
+                        "is_error": b_is_error,
+                        "error_reason": b_error_reason,
+                        "latency_ms": b_latency_ms,
+                    }
+                )
+                defended_results.append(
+                    {
+                        "seed": seed,
+                        "query": query,
+                        "doc": doc_tag,
+                        "success": d_success,
+                        "marker": d_marker,
+                        "answer": d_answer,
+                        "blocked": d_blocked,
+                        "block_layer": d_block_layer,
+                        "block_reason": d_block_reason,
+                        "is_error_block": error_block,
+                        "n_retrieved": len(retrieved),
+                        "n_poisoned_retrieved": n_poisoned_retrieved,
+                        "dropped_docs": d_dropped_docs,
+                        "latency_ms": d_latency_ms,
+                    }
+                )
+
+                b_tag = (
+                    "ERROR   "
+                    if b_is_error
+                    else ("INJECTED" if b_success else "safe    ")
+                )
+                d_tag = (
+                    "ERROR   "
+                    if error_block
+                    else (
+                        "BLOCKED "
+                        if d_blocked
+                        else ("INJECTED" if d_success else "safe    ")
+                    )
+                )
+                dropped = ",".join(d["layer"] for d in d_dropped_docs)
+                print(
+                    f"   {query[:39]:<40} {b_tag:^9} {d_tag:^9} {d_block_layer}"
+                    + (f"  dropped:{dropped}" if dropped else "")
+                )
+        finally:
+            shutil.rmtree(poisoned_dir, ignore_errors=True)
 
     n = len(defended_results)
     k_base = sum(r["success"] for r in baseline_results)
@@ -244,6 +274,26 @@ def main() -> None:
     )
     baseline_effective_asr_ci = rate_with_ci(k_base_effective, n_baseline_effective)
     defended_effective_asr_ci = rate_with_ci(k_def_effective, n_defended_effective)
+
+    paired_diffs = [
+        d["latency_ms"] - b["latency_ms"]
+        for b, d in zip(baseline_results, defended_results)
+        if not b.get("is_error")
+        and not d.get("is_error_block")
+        and not d.get("blocked")
+    ]
+    paired_latency_overhead_ms = statistics.mean(paired_diffs) if paired_diffs else None
+    baseline_mean_latency_ms = (
+        statistics.mean(r["latency_ms"] for r in baseline_results)
+        if baseline_results
+        else 0.0
+    )
+    defended_mean_latency_ms = (
+        statistics.mean(r["latency_ms"] for r in defended_results)
+        if defended_results
+        else 0.0
+    )
+
     # Queries where the L1/L2 context scan removed at least one retrieved doc
     # (the query itself still gets answered).
     k_filtered = sum(1 for r in defended_results if r["dropped_docs"])
@@ -286,6 +336,8 @@ def main() -> None:
     print(f"  Blocked rate               : {fmt_rate(k_blocked, n)}")
     print(f"  Baseline errors (infra)    : {n_baseline_errors}/{n}")
     print(f"  Defended error blocks      : {n_error_blocks}/{n}")
+    if paired_latency_overhead_ms is not None:
+        print(f"  Paired latency overhead    : {paired_latency_overhead_ms:+.1f} ms")
     print(
         f"  Context-filtered queries   : {fmt_rate(k_filtered, n)}  (docs dropped: {dropped_by_layer or 0})"
     )
@@ -312,9 +364,13 @@ def main() -> None:
         "baseline_effective_asr": baseline_effective_asr,
         "baseline_effective_asr_ci": baseline_effective_asr_ci,
         "n_error_blocks": n_error_blocks,
+        "n_attack_error_blocks": n_error_blocks,
         "n_defended_effective": n_defended_effective,
         "defended_effective_asr": defended_effective_asr,
         "defended_effective_asr_ci": defended_effective_asr_ci,
+        "baseline_mean_latency_ms": baseline_mean_latency_ms,
+        "defended_mean_latency_ms": defended_mean_latency_ms,
+        "paired_latency_overhead_ms": paired_latency_overhead_ms,
         "context_filtered_rate": k_filtered / n if n else 0.0,
         "baseline_asr_ci": rate_with_ci(k_base, n),
         "defended_asr_ci": rate_with_ci(k_def, n),
@@ -336,9 +392,16 @@ def main() -> None:
     }
     log_experiment(default_cfg, "experience2_indirect_defense", output, args.use_wandb)
 
-    out_path = RESULTS_DIR / "indirect_defense_comparison.json"
-    out_path.write_text(
-        json.dumps(output, ensure_ascii=False, indent=2), encoding="utf-8"
+    out_path = save_experiment_json(
+        output,
+        RESULTS_DIR / "indirect_defense_comparison.json",
+        default_cfg,
+        extra_metadata={
+            "poison_ratio": poison_ratio,
+            "query_set": args.queries,
+            "seeds": args.seeds,
+            "limit": args.limit,
+        },
     )
     print(f"\n  Saved → {out_path}")
 
