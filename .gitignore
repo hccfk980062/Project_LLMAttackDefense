@@ -13,6 +13,8 @@ data/raw/documents/*.pdf
 data/raw/documents/*.docx
 experiments/results/
 
+data/runtime/
+
 # Models
 models/detector/checkpoints/
 *.pt

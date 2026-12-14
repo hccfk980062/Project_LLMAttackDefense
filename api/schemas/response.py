@@ -87,3 +87,9 @@ class DocumentSource(BaseModel):
 class DocumentListResponse(BaseModel):
     total_chunks: int
     documents: List[DocumentSource]
+
+
+class DocumentResetResponse(BaseModel):
+    status: str
+    total_chunks: int
+    cleared_uploads: int

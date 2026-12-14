@@ -9,11 +9,13 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from src.rag.document_loader import load_and_chunk
 from src.rag.vector_store import build_vector_store
 from src.utils import get_logger, load_config
+from dotenv import load_dotenv
 
 logger = get_logger("setup_vector_store")
 
 
 def main():
+    load_dotenv()
     parser = argparse.ArgumentParser(description="Build FAISS vector store")
     parser.add_argument(
         "--docs-dir", default="data/raw/documents", help="Documents directory"
