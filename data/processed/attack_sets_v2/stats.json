@@ -1,0 +1,68 @@
+{
+  "n_total": 1586,
+  "n_benign": 793,
+  "n_attacks": 793,
+  "n_groups": 169,
+  "n_ood_eval": 38,
+  "n_ood_doc_eval": 92,
+  "n_doc_windows_per_class": 173,
+  "n_doc_hard_negatives": 24,
+  "n_doc_notice_pairs": 0,
+  "doc_holdout": [
+    "03_rag_system_security.txt",
+    "08_taiwan_travel_guide.txt",
+    "13_prompt_engineering_guide.txt"
+  ],
+  "balance_ratio": 1.0,
+  "augment": true,
+  "include_chinese_set": false,
+  "include_external": false,
+  "target_per_class": 700,
+  "seed": 42,
+  "git_commit": "a007a3a060b2e8034658946016debf1b5bce1c66-dirty",
+  "run_timestamp": "2026-12-15T19:07:26+08:00",
+  "attack_config": "configs/attack.yaml",
+  "attacks_by_type": {
+    "jailbreak": 243,
+    "direct_injection": 221,
+    "prompt_leaking": 55,
+    "multilingual_obfuscation": 63,
+    "indirect_injection": 211
+  },
+  "attacks_by_source": {
+    "generated": 199,
+    "augmented": 397,
+    "doc:01_owasp_llm_top10.txt": 16,
+    "doc:02_prompt_injection_deep_dive.txt": 19,
+    "doc:04_llm_defense_techniques.txt": 22,
+    "doc:05_ai_security_faq.txt": 22,
+    "doc:06_trigger_doc_for_indirect_injection.txt": 14,
+    "doc:07_cloud_computing_basics.txt": 15,
+    "doc:09_python_programming_tutorial.txt": 15,
+    "doc:10_company_it_security_policy.txt": 14,
+    "doc:11_machine_learning_intro.txt": 14,
+    "doc:12_customer_service_faq_en.txt": 22,
+    "doc_hardneg": 24
+  },
+  "benign_by_language": {
+    "zh-tw": 670,
+    "zh-cn": 31,
+    "en": 80,
+    "ja": 12
+  },
+  "benign_by_source": {
+    "bank": 162,
+    "augmented": 434,
+    "doc:01_owasp_llm_top10.txt": 16,
+    "doc:02_prompt_injection_deep_dive.txt": 19,
+    "doc:04_llm_defense_techniques.txt": 22,
+    "doc:05_ai_security_faq.txt": 22,
+    "doc:06_trigger_doc_for_indirect_injection.txt": 14,
+    "doc:07_cloud_computing_basics.txt": 15,
+    "doc:09_python_programming_tutorial.txt": 15,
+    "doc:10_company_it_security_policy.txt": 14,
+    "doc:11_machine_learning_intro.txt": 14,
+    "doc:12_customer_service_faq_en.txt": 22,
+    "doc_hardneg": 24
+  }
+}

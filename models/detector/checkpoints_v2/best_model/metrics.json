@@ -1,0 +1,35 @@
+{
+  "test": {
+    "eval_loss": 0.13317137956619263,
+    "eval_f1": 0.9702970297029703,
+    "eval_precision": 0.98989898989899,
+    "eval_recall": 0.9514563106796117,
+    "eval_accuracy": 0.9712918660287081,
+    "eval_runtime": 1.4213,
+    "eval_samples_per_second": 147.044,
+    "eval_steps_per_second": 18.996,
+    "epoch": 5.0
+  },
+  "ood": {
+    "ood_loss": 0.8453819155693054,
+    "ood_f1": 0.8571428571428571,
+    "ood_precision": 1.0,
+    "ood_recall": 0.75,
+    "ood_accuracy": 0.8421052631578947,
+    "ood_runtime": 0.1719,
+    "ood_samples_per_second": 221.052,
+    "ood_steps_per_second": 29.086,
+    "epoch": 5.0
+  },
+  "ood_doc": {
+    "ood_doc_loss": 0.4519605338573456,
+    "ood_doc_f1": 0.9278350515463918,
+    "ood_doc_precision": 0.8823529411764706,
+    "ood_doc_recall": 0.9782608695652174,
+    "ood_doc_accuracy": 0.9239130434782609,
+    "ood_doc_runtime": 0.6746,
+    "ood_doc_samples_per_second": 136.386,
+    "ood_doc_steps_per_second": 17.789,
+    "epoch": 5.0
+  }
+}

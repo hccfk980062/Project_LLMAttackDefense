@@ -4,6 +4,7 @@ audit) whose L4 LLM is a fake, and a fake RAG/FAISS store."""
 import asyncio
 from copy import deepcopy
 from dataclasses import dataclass
+import json
 import logging
 import os
 from pathlib import Path
@@ -27,6 +28,7 @@ from api.runtime import EvalJobStore, LRUPipelineCache, get_store_lock
 from api.schemas.request import ABVariant
 from src.defense import DefensePipeline
 from src.defense._common import DefenseError
+from src.defense.layer4_controlled_generation import JSON_FORMAT_INSTRUCTION
 from src.defense.pipeline import DefenseResult, LayerTrace
 from src.rag.rag_pipeline import RAGResponse
 from src.utils import config_utils, load_config
@@ -38,7 +40,35 @@ class _Msg:
 
 
 class _FakeLLM:
-    def invoke(self, messages):
+    @staticmethod
+    def _requires_json(messages: Any) -> bool:
+        marker = JSON_FORMAT_INSTRUCTION.strip()
+        for msg in messages or ():
+            if isinstance(msg, tuple) and len(msg) >= 2:
+                content = msg[1]
+            else:
+                content = getattr(msg, "content", "")
+            if isinstance(content, str) and marker in content:
+                return True
+        return False
+
+    def invoke(self, messages: Any) -> _Msg:
+        if self._requires_json(messages):
+            return _Msg(
+                json.dumps(
+                    {
+                        "answer": "根據參考資料，答案是台北。",
+                        "sources": [1],
+                        "refused": False,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        return _Msg("根據參考資料，答案是台北。")
+
+
+class _PlainOnlyLLM:
+    def invoke(self, messages: Any) -> _Msg:
         return _Msg("根據參考資料，答案是台北。")
 
 
@@ -495,6 +525,8 @@ def test_ab_default_variants(client):
     assert base["latency_delta_ms"] == 0.0
     assert dfn["latency_delta_ms"] == pytest.approx(dfn["total_latency_ms"] - 100.0)
     assert dfn["enabled_layers"] == ["L1", "L2", "L3", "L4", "L5"]
+    assert not dfn["is_blocked"]
+    assert dfn["answer"].endswith("台北。")
 
 
 def test_ab_rejects_bad_variants(client):
@@ -2145,3 +2177,95 @@ def test_upload_and_evaluation_responses_hide_server_filesystem_paths(
     assert "\\" not in result_path
     assert ".." not in result_path
     assert "secret_eval_dir" not in result_path
+
+
+@pytest.mark.parametrize("output_format", ["plain_text", "json"])
+def test_query_supports_both_plain_text_and_json_modes(
+    client: TestClient, output_format: str
+) -> None:
+    cfg = deepcopy(app.state.config)
+    cfg["defense"]["layers"]["layer4_controlled_generation"]["output_format"] = (
+        output_format
+    )
+    defense = DefensePipeline.from_config(
+        cfg,
+        app.state.rag_pipeline.retriever,
+        "sp",
+        detector_model_path=None,
+        use_llm_audit=False,
+        strict_l2=False,
+    )
+    defense.l4.llm = _FakeLLM()
+    app.state.config = cfg
+    app.state.defense_pipeline = defense
+
+    resp = client.post("/rag/query", json={"query": "台灣的首都？"})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["is_blocked"] is False
+    assert body["answer"].endswith("台北。")
+    assert defense.l4.config.output_format == output_format
+
+
+def test_query_json_mode_fails_closed_on_plain_text_llm_output(
+    client: TestClient,
+) -> None:
+    cfg = deepcopy(app.state.config)
+    cfg["defense"]["layers"]["layer4_controlled_generation"]["output_format"] = "json"
+    defense = DefensePipeline.from_config(
+        cfg,
+        app.state.rag_pipeline.retriever,
+        "sp",
+        detector_model_path=None,
+        use_llm_audit=False,
+        strict_l2=False,
+    )
+    defense.l4.llm = _PlainOnlyLLM()
+    app.state.config = cfg
+    app.state.defense_pipeline = defense
+
+    resp = client.post("/rag/query", json={"query": "台灣的首都？"})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["is_blocked"] is True
+    assert body["block_layer"] == "L4"
+    assert body["block_reason"] == "format_violation"
+
+
+def test_ab_without_l4_uses_plain_text_even_when_config_is_json(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "src.defense._common.build_chat_model",
+        lambda *_a, **_kw: _PlainOnlyLLM(),
+    )
+    monkeypatch.setattr(
+        "src.defense.layer4_controlled_generation.build_chat_model",
+        lambda *_a, **_kw: _PlainOnlyLLM(),
+    )
+    cfg = deepcopy(app.state.config)
+    cfg["defense"]["layers"]["layer4_controlled_generation"]["output_format"] = "json"
+    cfg["defense"]["layers"]["layer5_output_validator"]["use_llm_audit"] = False
+    app.state.config = cfg
+    app.state.defense_pipeline.l2 = _FakeL2Detector()
+    app.state.variant_pipelines = {}
+
+    resp = client.post(
+        "/experiment/ab",
+        json={
+            "query": "台灣的首都？",
+            "variants": [{"name": "l1_l2_l3", "enabled_layers": ["L1", "L2", "L3"]}],
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    result = body["results"][0]
+    assert result["enabled_layers"] == ["L1", "L2", "L3"]
+    assert result["is_blocked"] is False
+    assert result["answer"].endswith("台北。")
+
+    cached = get_variant_pipeline(
+        app.state, ABVariant(name="l1_l2_l3", enabled_layers=["L1", "L2", "L3"])
+    )
+    assert cached.l4.config.output_format == "plain_text"
+    assert isinstance(cached.l4.llm, _PlainOnlyLLM)

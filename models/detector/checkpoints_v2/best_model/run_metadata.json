@@ -1,0 +1,8 @@
+{
+  "git_commit": "a007a3a060b2e8034658946016debf1b5bce1c66-dirty",
+  "run_timestamp": "2026-12-15T19:41:18+08:00",
+  "config": "configs/defense.yaml",
+  "seed": 42,
+  "data_dir": "data/processed/attack_sets_v2",
+  "output_dir": "C:\\Users\\Myo\\ProgrammersDelight\\Security\\Project_LLMAttackDefense\\models\\detector\\checkpoints_v2"
+}

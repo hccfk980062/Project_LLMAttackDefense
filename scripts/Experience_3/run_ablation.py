@@ -69,12 +69,18 @@ CONFIGS = [
     Config("l3_only", {"L3"}, "L3 Only (Prompt Segmentation)"),
     Config("l5_only", {"L5"}, "L5 Only (Output Validator)"),
     Config("l3_l5", {"L3", "L5"}, "L3 + L5"),
-    # NOTE: DefensePipeline always runs L4 generation regardless of whether
-    # "L4" is in enabled_layers. Under default output_format="plain_text" (and
-    # use_llama_guard=False), l3_l4_l5 is functionally identical to l3_l5; the
-    # config name is preserved for --configs CLI compatibility (see l3_l4json_l5
-    # for L4's active JSON structured-output constraint).
-    Config("l3_l4_l5", {"L3", "L4", "L5"}, "L3 + L4(plain) + L5 [eq L3+L5]"),
+    # NOTE: DefensePipeline only applies L4 defense constraints
+    # (output_format="json" and use_llama_guard) when "L4" is in enabled_layers.
+    # Pin l3_l4_l5 to output_format="plain_text" so it stays the L4(plain)
+    # control arm even when configs/default.yaml defaults to "json"; the config
+    # name is preserved for --configs CLI compatibility (see l3_l4json_l5 for
+    # L4's active JSON structured-output constraint).
+    Config(
+        "l3_l4_l5",
+        {"L3", "L4", "L5"},
+        "L3 + L4(plain) + L5 [eq L3+L5]",
+        overrides={"output_format": "plain_text"},
+    ),
     # L4 structured output (proposal: 格式約束／輸出結構限制) — the answer has to
     # fit {answer, sources, refused}, and L5 checks that format.
     Config(
@@ -99,6 +105,14 @@ CONFIGS = [
         overrides={"output_format": "json"},
     ),
 ]
+
+
+def _resolve_effective_l4_format(cfg: Config, default_l4_format: str) -> str:
+    """Match DefensePipeline's L4 gating so exported metadata never mislabels
+    non-L4 ablation arms as JSON when default.yaml defaults to output_format='json'."""
+    if "L4" not in cfg.layers:
+        return "plain_text"
+    return str(cfg.overrides.get("output_format", default_l4_format))
 
 
 def run_config(
@@ -463,7 +477,7 @@ def main() -> None:
                     **cfg.overrides,
                     "context_audit_prompt": args.context_audit_prompt,
                 }
-            effective_l4_format = cfg.overrides.get("output_format", default_l4_format)
+            effective_l4_format = _resolve_effective_l4_format(cfg, default_l4_format)
             effective_strict_json = bool(
                 cfg.overrides.get("strict_json", default_strict_json)
             )

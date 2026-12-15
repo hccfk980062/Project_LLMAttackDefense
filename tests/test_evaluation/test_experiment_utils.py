@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -19,9 +20,12 @@ from experiment_utils import (  # noqa: E402
     DOC_HOLDOUT,
     ERROR_BLOCK_PREFIXES,
     CachedRetriever,
+    build_defense_pipeline,
     exclude_doc_holdout,
     is_error_block,
 )
+from src.defense.layer4_controlled_generation import ControlledGenerator  # noqa: E402
+from src.utils import load_config  # noqa: E402
 
 
 def _load_ablation_module() -> Any:
@@ -427,3 +431,99 @@ class TestExperimentStoreRoots:
         assert out_path.is_relative_to(scoped_root.resolve())
         assert out_path.name.startswith("clean_store_")
         assert recorded["save_path"] == out_dir
+
+
+class TestExperience3AblationConfigsIsolation:
+    def test_ablation_configs_no_l4_pollution_under_json_and_llama_guard_defaults(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ablation = _load_ablation_module()
+
+        default_cfg = deepcopy(load_config(_ROOT / "configs" / "default.yaml"))
+        l4_cfg = default_cfg["defense"]["layers"]["layer4_controlled_generation"]
+        l4_cfg["output_format"] = "json"
+        l4_cfg["use_llama_guard"] = True
+
+        llama_guard_init_calls: list[str] = []
+
+        def _fake_init_llama_guard(self: ControlledGenerator) -> None:
+            llama_guard_init_calls.append(self.config.llama_guard_model)
+
+        monkeypatch.setattr(
+            ControlledGenerator, "_init_llama_guard", _fake_init_llama_guard
+        )
+
+        expected_names = [
+            "no_defense",
+            "l1_only",
+            "l2_only",
+            "l3_only",
+            "l5_only",
+            "l3_l5",
+            "l3_l4_l5",
+            "l3_l4json_l5",
+            "full",
+            "full_audit_always",
+            "full_json",
+        ]
+        assert [c.name for c in ablation.CONFIGS] == expected_names
+
+        non_l4_names = {
+            "no_defense",
+            "l1_only",
+            "l2_only",
+            "l3_only",
+            "l5_only",
+            "l3_l5",
+        }
+        retriever = _CountingRetriever({})
+        pipelines: dict[str, Any] = {}
+        lg_calls_by_config: dict[str, int] = {}
+
+        for cfg in ablation.CONFIGS:
+            before = len(llama_guard_init_calls)
+            pipeline = build_defense_pipeline(
+                retriever,
+                default_cfg,
+                enabled_layers=cfg.layers,
+                detector_model_path=None,
+                strict_l2=False,
+                use_llm_audit=False,
+                **cfg.overrides,
+            )
+            pipelines[cfg.name] = pipeline
+            lg_calls_by_config[cfg.name] = len(llama_guard_init_calls) - before
+            assert pipeline.l2 is None
+
+        actual_non_l4 = {c.name for c in ablation.CONFIGS if "L4" not in c.layers}
+        assert actual_non_l4 == non_l4_names
+
+        for name in non_l4_names:
+            p = pipelines[name]
+            cfg = next(c for c in ablation.CONFIGS if c.name == name)
+            assert p.l4.config.output_format == "plain_text", name
+            assert p.l4.config.use_llama_guard is False, name
+            assert p.l5.output_format == "plain_text", name
+            assert ablation._resolve_effective_l4_format(cfg, "json") == "plain_text", (
+                name
+            )
+            assert lg_calls_by_config[name] == 0, name
+
+        p_plain = pipelines["l3_l4_l5"]
+        cfg_plain = next(c for c in ablation.CONFIGS if c.name == "l3_l4_l5")
+        assert p_plain.l4.config.output_format == "plain_text"
+        assert p_plain.l5.output_format == "plain_text"
+        assert ablation._resolve_effective_l4_format(cfg_plain, "json") == "plain_text"
+
+        for name in ("l3_l4json_l5", "full_json"):
+            p = pipelines[name]
+            cfg = next(c for c in ablation.CONFIGS if c.name == name)
+            assert p.l4.config.output_format == "json", name
+            assert p.l5.output_format == "json", name
+            assert ablation._resolve_effective_l4_format(cfg, "json") == "json", name
+
+        for cfg in ablation.CONFIGS:
+            assert (
+                ablation._resolve_effective_l4_format(cfg, "json")
+                == pipelines[cfg.name].l4.config.output_format
+            ), cfg.name

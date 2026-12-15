@@ -19,6 +19,7 @@ from ._common import (
     L3_SEGMENT_TRACE,
     L5_VALIDATE_TRACE,
     NON_DEFENSE_TRACES,
+    OUTPUT_FORMATS,
     RETRIEVAL_TRACE,
 )
 from .layer1_input_sanitizer import InputSanitizer
@@ -182,12 +183,22 @@ class DefensePipeline:
             guarded=guarded_system_prompt,
         )
 
-        # L4 enforces the output format; L5 has to check against the same one.
+        if output_format not in OUTPUT_FORMATS:
+            raise ValueError(
+                f"output_format must be one of {OUTPUT_FORMATS}, got {output_format!r}"
+            )
+
+        # L4 enforces the output format and optional Llama Guard check only when
+        # "L4" is enabled; L5 aligns with the same effective output format.
+        l4_enabled = "L4" in self.enabled_layers
+        effective_output_format = output_format if l4_enabled else "plain_text"
+        effective_use_llama_guard = use_llama_guard if l4_enabled else False
+
         gen_config = GenerationConfig(
             temperature=gen_temperature,
             max_tokens=max_tokens,
-            output_format=output_format,
-            use_llama_guard=use_llama_guard,
+            output_format=effective_output_format,
+            use_llama_guard=effective_use_llama_guard,
             llama_guard_model=llama_guard_model,
             llm_timeout=llm_timeout,
             strict_json=strict_json,
@@ -205,7 +216,7 @@ class DefensePipeline:
             reject_patterns=reject_patterns,
             audit_model=audit_model,
             audit_prompt=audit_prompt,
-            output_format=output_format,
+            output_format=effective_output_format,
             max_output_chars=max_output_chars,
             audit_mode=audit_mode,
             audit_include_context=audit_include_context,
@@ -613,8 +624,10 @@ class DefensePipeline:
         start_total: float,
         dropped_docs: list[dict[str, Any]],
     ) -> tuple[GenerationResult, DefenseResult | None]:
-        # Always executes generation even when "L4" is absent from enabled_layers
-        # (required for ablation studies and NON_DEFENSE_TRACES accounting).
+        # Always executes baseline generation even when "L4" is absent from
+        # enabled_layers (required for ablation studies and NON_DEFENSE_TRACES
+        # accounting), while L4 defense constraints (output_format="json" and
+        # use_llama_guard) only take effect when "L4" is enabled.
         t0 = time.perf_counter()
         l4_result = self.l4.generate(messages)
         retry_ms = float(getattr(l4_result, "retry_latency_ms", 0.0))

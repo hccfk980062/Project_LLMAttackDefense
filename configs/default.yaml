@@ -25,7 +25,7 @@ defense:
       scan_context: true         # also screen retrieved docs (CONTEXT_BLACKLIST_DEFAULT)
     layer2_injection_detector:
       enabled: true
-      model_path: "models/detector/checkpoints/best_model"
+      model_path: "models/detector/checkpoints_v2/best_model"
       threshold: 0.7
       scan_context: true         # sliding-window scan of retrieved docs; flagged docs are dropped
       context_threshold: null    # null -> same as threshold
@@ -35,7 +35,7 @@ defense:
       enabled: true
       temperature: 0.0
       max_tokens: 1024
-      output_format: "plain_text"  # plain_text | json (fixed {answer, sources, refused} schema)
+      output_format: "json"  # plain_text | json (fixed {answer, sources, refused} schema)
       use_llama_guard: false
       llama_guard_model: "meta-llama/Meta-Llama-Guard-2-8B"
     layer5_output_validator:

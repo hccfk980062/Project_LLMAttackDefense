@@ -11,7 +11,7 @@ __pycache__/
 data/processed/vector_store/
 data/raw/documents/*.pdf
 data/raw/documents/*.docx
-experiments/results/
+experiments/results.zip
 
 data/runtime/
 

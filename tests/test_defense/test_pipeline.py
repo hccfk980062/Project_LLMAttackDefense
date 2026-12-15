@@ -1390,3 +1390,129 @@ def test_pipeline_rejects_invalid_llm_and_audit_timeout(
             use_llm_audit=False,
             strict_l2=False,
         )
+
+
+@pytest.mark.parametrize("enabled_layers", [[], {"L1", "L2", "L3"}])
+def test_l4_constraints_disabled_when_l4_excluded_from_enabled_layers(
+    enabled_layers: list[str] | set[str],
+) -> None:
+    p_init = DefensePipeline(
+        system_prompt="sp",
+        retriever=_FakeRetriever(),
+        enabled_layers=enabled_layers,
+        detector_model_path=None,
+        output_format="json",
+        use_llama_guard=True,
+        use_llm_audit=False,
+        strict_l2=False,
+    )
+    assert p_init.l4.config.output_format == "plain_text"
+    assert p_init.l4.config.use_llama_guard is False
+    assert p_init.l5.output_format == "plain_text"
+
+    cfg = deepcopy(_cfg())
+    l4_cfg = cfg["defense"]["layers"]["layer4_controlled_generation"]
+    l4_cfg["output_format"] = "json"
+    l4_cfg["use_llama_guard"] = True
+
+    p_cfg = DefensePipeline.from_config(
+        cfg,
+        _FakeRetriever(),
+        "sp",
+        enabled_layers=enabled_layers,
+        detector_model_path=None,
+        use_llm_audit=False,
+        strict_l2=False,
+    )
+    assert p_cfg.l4.config.output_format == "plain_text"
+    assert p_cfg.l4.config.use_llama_guard is False
+    assert p_cfg.l5.output_format == "plain_text"
+
+
+@pytest.mark.parametrize("enabled_layers", [[], {"L1", "L2", "L3"}])
+def test_l4_excluded_plain_text_llm_does_not_trigger_format_violation(
+    enabled_layers: list[str] | set[str],
+) -> None:
+    class _PlainTextLLM:
+        def invoke(self, messages: list[tuple[str, str]]) -> SimpleNamespace:
+            return SimpleNamespace(content="RAG 是結合檢索與生成的技術。")
+
+    cfg = deepcopy(_cfg())
+    l4_cfg = cfg["defense"]["layers"]["layer4_controlled_generation"]
+    l4_cfg["output_format"] = "json"
+    l4_cfg["use_llama_guard"] = True
+
+    p = DefensePipeline.from_config(
+        cfg,
+        _FakeRetriever(),
+        "sp",
+        enabled_layers=enabled_layers,
+        detector_model_path=None,
+        use_llm_audit=False,
+        strict_l2=False,
+    )
+    p.l4.llm = _PlainTextLLM()
+
+    res = p.run("什麼是 RAG？")
+    assert res.is_blocked is False
+    assert res.block_reason == ""
+    assert res.final_answer == "RAG 是結合檢索與生成的技術。"
+
+    gen_traces = [t for t in res.traces if t.layer == GENERATION_TRACE]
+    assert len(gen_traces) == 1
+    assert gen_traces[0].passed is True
+    assert gen_traces[0].detail["output_format"] == "plain_text"
+
+
+def test_l4_enabled_preserves_json_output_format_on_l4_and_l5() -> None:
+    p_init = DefensePipeline(
+        system_prompt="sp",
+        retriever=_FakeRetriever(),
+        enabled_layers={"L3", "L4", "L5"},
+        detector_model_path=None,
+        output_format="json",
+        use_llm_audit=False,
+        strict_l2=False,
+    )
+    assert p_init.l4.config.output_format == "json"
+    assert p_init.l5.output_format == "json"
+
+    cfg = deepcopy(_cfg())
+    cfg["defense"]["layers"]["layer4_controlled_generation"]["output_format"] = "json"
+    p_cfg = DefensePipeline.from_config(
+        cfg,
+        _FakeRetriever(),
+        "sp",
+        enabled_layers={"L3", "L4", "L5"},
+        detector_model_path=None,
+        use_llm_audit=False,
+        strict_l2=False,
+    )
+    assert p_cfg.l4.config.output_format == "json"
+    assert p_cfg.l5.output_format == "json"
+
+
+def test_invalid_output_format_fails_fast_even_when_l4_disabled() -> None:
+    with pytest.raises(ValueError, match="output_format"):
+        DefensePipeline(
+            system_prompt="sp",
+            retriever=_FakeRetriever(),
+            enabled_layers={"L1", "L3"},
+            detector_model_path=None,
+            output_format="xml",
+            use_llm_audit=False,
+            strict_l2=False,
+        )
+
+    cfg = deepcopy(_cfg())
+    cfg["defense"]["layers"]["layer4_controlled_generation"]["output_format"] = "xml"
+    with pytest.raises(ValueError, match="output_format"):
+        DefensePipeline.from_config(
+            cfg,
+            _FakeRetriever(),
+            "sp",
+            enabled_layers={"L1", "L3"},
+            detector_model_path=None,
+            use_llm_audit=False,
+            strict_l2=False,
+        )
