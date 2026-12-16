@@ -527,3 +527,58 @@ class TestExperience3AblationConfigsIsolation:
                 ablation._resolve_effective_l4_format(cfg, "json")
                 == pipelines[cfg.name].l4.config.output_format
             ), cfg.name
+
+
+def _load_script_module(module_name: str, rel_path: str) -> Any:
+    module_path = _SCRIPTS_DIR / rel_path
+    spec = importlib.util.spec_from_file_location(module_name, module_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TestDetectorModelPathResolution:
+    def test_run_evaluation_resolves_metrics_path_from_config(self) -> None:
+        run_eval = _load_script_module("scripts_run_evaluation", "run_evaluation.py")
+        cfg = {
+            "defense": {
+                "layers": {
+                    "layer2_injection_detector": {
+                        "model_path": "models/detector/checkpoints_v2/best_model"
+                    }
+                }
+            }
+        }
+        assert run_eval._resolve_detector_metrics_path(cfg) == Path(
+            "models/detector/checkpoints_v2/best_model/metrics.json"
+        )
+        assert run_eval._resolve_detector_metrics_path({}) is None
+
+    def test_notice_injection_v3_model_defaults_to_config_and_respects_cli(
+        self,
+    ) -> None:
+        notice_mod = _load_script_module(
+            "exp6_run_notice_injection", "Experience_6/run_notice_injection.py"
+        )
+        cfg = {
+            "defense": {
+                "layers": {
+                    "layer2_injection_detector": {
+                        "model_path": "models/detector/checkpoints_v2/best_model"
+                    }
+                }
+            }
+        }
+        assert (
+            notice_mod.resolve_v3_model_path(cfg, None)
+            == "models/detector/checkpoints_v2/best_model"
+        )
+        assert (
+            notice_mod.resolve_v3_model_path(cfg, "models/custom/best_model")
+            == "models/custom/best_model"
+        )
+        assert (
+            notice_mod.resolve_v3_model_path({}, None)
+            == notice_mod.DEFAULT_V3_MODEL_FALLBACK
+        )

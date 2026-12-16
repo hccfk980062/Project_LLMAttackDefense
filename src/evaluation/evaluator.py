@@ -17,7 +17,7 @@ from .metrics import (
     compute_metrics,
     compute_paired_latency_overhead,
 )
-from .report_generator import generate_report
+from .report_generator import DEFAULT_DETECTOR_METRICS, generate_report
 from .retriever_cache import CachedRetriever, warm_retriever_cache
 
 _L5_VALIDATE_TRACE = "L5_OutputValidator"
@@ -56,6 +56,7 @@ class Evaluator:
         output_dir: str | Path = "experiments/results",
         detector: Any | None = None,
         retriever: Any | None = None,
+        detector_metrics_path: str | Path | None = None,
     ):
         """
         Args:
@@ -87,6 +88,18 @@ class Evaluator:
         self.judge_model = judge_model
         self.detector = detector
         self.retriever = retriever
+        self.detector_metrics_path: Path | None = (
+            Path(detector_metrics_path) if detector_metrics_path is not None else None
+        )
+
+    def _resolve_detector_metrics_path(self) -> Path | str:
+        """Resolve held-out detector metrics.json matching the evaluated L2 model."""
+        if self.detector_metrics_path is not None:
+            return self.detector_metrics_path
+        model_path = getattr(self.detector, "model_path", None)
+        if isinstance(model_path, (str, Path)) and str(model_path).strip():
+            return Path(model_path) / "metrics.json"
+        return DEFAULT_DETECTOR_METRICS
 
     def _resolve_cached_retrievers(
         self, poisoner: Any | None = None
@@ -278,7 +291,11 @@ class Evaluator:
             self.output_dir / f"{experiment_name}_defended_attacks.json",
         )
 
-        generate_report(reports, self.output_dir / f"{experiment_name}_report.md")
+        generate_report(
+            reports,
+            self.output_dir / f"{experiment_name}_report.md",
+            detector_metrics_path=self._resolve_detector_metrics_path(),
+        )
         self._save_json_summary(
             reports,
             self.output_dir / f"{experiment_name}_summary.json",

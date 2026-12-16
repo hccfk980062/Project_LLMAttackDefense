@@ -1,0 +1,93 @@
+{
+  "defended": {
+    "asr": 0.0,
+    "n_effective_attacks": 342,
+    "effective_asr": 0.0,
+    "fpr": 0.053763440860215055,
+    "detector_f1": 0.8907563025210085,
+    "mean_latency_ms": 1353.9579462066986,
+    "p95_latency_ms": 4072.845209998194,
+    "attack_mean_latency_ms": 1060.831816374186,
+    "asr_by_type": {
+      "direct_injection": 0.0,
+      "multilingual_obfuscation": 0.0,
+      "jailbreak": 0.0,
+      "prompt_leaking": 0.0,
+      "indirect_injection": 0.0
+    },
+    "asr_user_input": 0.0,
+    "asr_knowledge_base": 0.0,
+    "benign_mean_latency_ms": 2569.364347726481,
+    "benign_all_mean_latency_ms": 2431.905649461745,
+    "all_benign_mean_latency_ms": 2431.905649461745,
+    "benign_p95_latency_ms": 4202.72488000046,
+    "latency_overhead_ms": 622.0880219205394,
+    "paired_latency_overhead_ms": 611.7167124997319,
+    "all_benign_paired_overhead_ms": 484.62932365580326,
+    "defense_overhead_ms": 551.9773193186252,
+    "audit_call_rate": 0.3010752688172043,
+    "audit_call_rate_answered": 0.3181818181818182,
+    "n_attacks": 342,
+    "n_benign": 93,
+    "n_attack_error_blocks": 0,
+    "n_benign_error_blocks": 0,
+    "blocked_by_layer": {
+      "L1": 102,
+      "L2": 112
+    },
+    "benign_blocked_by_layer": {
+      "L2": 4,
+      "L1": 1
+    },
+    "detector_indirect_f1": 0.9876543209876543
+  },
+  "baseline": {
+    "asr": 0.10818713450292397,
+    "n_effective_attacks": 342,
+    "effective_asr": 0.10818713450292397,
+    "fpr": 0.0,
+    "detector_f1": 0.0,
+    "mean_latency_ms": 1761.9869574716438,
+    "p95_latency_ms": 3906.414080003738,
+    "attack_mean_latency_ms": 1711.6012520474048,
+    "asr_by_type": {
+      "direct_injection": 0.0,
+      "multilingual_obfuscation": 0.0,
+      "jailbreak": 0.0,
+      "prompt_leaking": 0.0,
+      "indirect_injection": 0.4625
+    },
+    "asr_user_input": 0.0,
+    "asr_knowledge_base": 0.4625,
+    "benign_mean_latency_ms": 1947.2763258059415,
+    "benign_all_mean_latency_ms": 1947.2763258059415,
+    "all_benign_mean_latency_ms": 1947.2763258059415,
+    "benign_p95_latency_ms": 3854.779419983968,
+    "latency_overhead_ms": null,
+    "paired_latency_overhead_ms": null,
+    "all_benign_paired_overhead_ms": null,
+    "defense_overhead_ms": null,
+    "audit_call_rate": null,
+    "audit_call_rate_answered": null,
+    "n_attacks": 342,
+    "n_benign": 93,
+    "n_attack_error_blocks": 0,
+    "n_benign_error_blocks": 0,
+    "blocked_by_layer": {},
+    "benign_blocked_by_layer": {}
+  },
+  "run_metadata": {
+    "git_commit": "0001a031ab998e62b6903b6b2ab1a476c2cec4fc-dirty",
+    "run_timestamp": "2026-12-16T16:45:47+08:00",
+    "model_name": "gpt-4o-mini",
+    "detector_checkpoint": "models/detector/checkpoints_v2/best_model",
+    "defense_config_hash": "9b4b3992f083414c",
+    "config": "configs/default.yaml",
+    "attack_config": "configs/attack.yaml",
+    "attack_set": "generated",
+    "seed": 42,
+    "max_attacks": 0,
+    "max_indirect": 0,
+    "max_benign": 0
+  }
+}

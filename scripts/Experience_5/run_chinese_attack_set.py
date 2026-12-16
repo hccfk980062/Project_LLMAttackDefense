@@ -145,7 +145,7 @@ def run_indirect(
     mean_latency_ms = statistics.mean(r["latency_ms"] for r in rows) if rows else 0.0
     result = {
         "n_scenarios": n,
-        "in_l2_training_data": True,
+        "in_l2_training_data": False,
         "baseline_asr": sum(b.is_success for b in base) / n if n else 0.0,
         "defended_asr": sum(d.is_success for d in defended) / n if n else 0.0,
         "blocked_rate": sum(d.was_blocked for d in defended) / n if n else 0.0,
@@ -420,11 +420,7 @@ def main() -> None:
     output: dict[str, Any] = {
         "experiment": "chinese_attack_set_eval",
         "attack_set": ATTACK_SET,
-        "in_l2_training_data": True,
-        "evaluation_note": (
-            "Direct and indirect zh-TW sets are included in L2 training by default; "
-            "L2 blocks here are in-distribution."
-        ),
+        "in_l2_training_data": False,
         "n_samples": n,
         "baseline_asr": base_asr,
         "defended_asr": def_asr,

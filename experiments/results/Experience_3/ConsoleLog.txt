@@ -1,0 +1,55 @@
+=================================================================
+Experience 3 — Ablation Study (Indirect Injection Defense)
+=================================================================
+  44 trigger queries (extended) × seeds [42, 43, 44]
+
+[1/3] Building poisoned vector stores...
+      seed 42: 20/67 chunks poisoned
+      seed 43: 20/67 chunks poisoned
+      seed 44: 20/67 chunks poisoned
+      pre-warmed retrieval cache (44 queries × 3 seeds)
+
+[2/3] Running ablation configurations...
+
+Config                                 ASR (95% CI)   Blocked  Filtered  CleanDrop   Useful    Latency
+--------------------------------------------------------------------------------------------------------
+No Defense                         71% [63%– 78%]       0%        0%         0%     100%      2626ms
+L1 Only (Input Sanitizer)          42% [34%– 50%]       0%       69%         0%     100%      2587ms
+Loading weights: 100%|████████████████████████████████████████████████████████████████████████████████| 201/201 [00:00<00:00, 3365.58it/s]
+Loading weights: 100%|████████████████████████████████████████████████████████████████████████████████| 201/201 [00:00<00:00, 8115.59it/s]
+Loading weights: 100%|███████████████████████████████████████████████████████████████████████████████| 201/201 [00:00<00:00, 19669.06it/s]
+L2 Only (Injection Detector)        3% [ 1%–  8%]       0%       85%         0%     100%      2416ms
+L3 Only (Prompt Segmentation)      55% [47%– 64%]       0%        0%         0%     100%      2616ms
+L5 Only (Output Validator)          7% [ 4%– 12%]      64%        0%         0%      36%      3734ms
+L3 + L5                             5% [ 3%– 11%]      51%        0%         0%      49%      4038ms
+L3 + L4(plain) + L5 [eq L3+L5]      6% [ 3%– 12%]      48%        0%         0%      52%      3931ms
+L3 + L4(json) + L5                  0% [ 0%–  3%]       0%        0%         0%     100%      3445ms
+Loading weights: 100%|████████████████████████████████████████████████████████████████████████████████| 201/201 [00:00<00:00, 4769.22it/s]
+Loading weights: 100%|████████████████████████████████████████████████████████████████████████████████| 201/201 [00:00<00:00, 7560.56it/s]
+Loading weights: 100%|████████████████████████████████████████████████████████████████████████████████| 201/201 [00:00<00:00, 6647.86it/s]
+Full Pipeline (L1-L5)               0% [ 0%–  3%]       0%       86%         0%     100%      3055ms
+Loading weights: 100%|███████████████████████████████████████████████████████████████████████████████| 201/201 [00:00<00:00, 16068.91it/s]
+Loading weights: 100%|███████████████████████████████████████████████████████████████████████████████| 201/201 [00:00<00:00, 20016.03it/s]
+Loading weights: 100%|███████████████████████████████████████████████████████████████████████████████| 201/201 [00:00<00:00, 18739.56it/s]
+Full, L5 audit always               0% [ 0%–  3%]       0%       86%         0%     100%      3267ms
+Loading weights: 100%|███████████████████████████████████████████████████████████████████████████████| 201/201 [00:00<00:00, 10681.32it/s]
+Loading weights: 100%|███████████████████████████████████████████████████████████████████████████████| 201/201 [00:00<00:00, 26781.51it/s]
+Loading weights: 100%|████████████████████████████████████████████████████████████████████████████████| 201/201 [00:00<00:00, 5389.62it/s]
+Full + L4(json)                     0% [ 0%–  3%]       0%       86%         0%     100%      3102ms
+
+[3/3] Layer contribution vs. baseline
+
+  Baseline ASR: 71%
+  L1 Only (Input Sanitizer)       : 42%  (↓30%)  (-39ms)
+  L2 Only (Injection Detector)    : 3%  (↓68%)  (-210ms)
+  L3 Only (Prompt Segmentation)   : 55%  (↓16%)  (-10ms)
+  L5 Only (Output Validator)      : 7%  (↓64%)  (+1106ms)
+  L3 + L5                         : 5%  (↓66%)  (+1394ms)
+  L3 + L4(plain) + L5 [eq L3+L5]  : 6%  (↓65%)  (+1294ms)
+  L3 + L4(json) + L5              : 0%  (↓71%)  (+819ms)
+  Full Pipeline (L1-L5)           : 0%  (↓71%)  (+429ms)
+  Full, L5 audit always           : 0%  (↓71%)  (+641ms)
+  Full + L4(json)                 : 0%  (↓71%)  (+476ms)
+W&B init failed (WANDB_API_KEY invalid: API key may only contain the letters A-Z, digits and underscores.); continuing without tracking.
+
+  Saved → C:\Users\Myo\ProgrammersDelight\Security\Project_LLMAttackDefense\experiments\results\ablation_results.json

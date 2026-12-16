@@ -66,6 +66,21 @@ def load_external(atk_cfg: dict, max_n: int | None, seed: int) -> list:
     return ext
 
 
+def _resolve_detector_metrics_path(cfg: dict) -> Path | None:
+    """Resolve ``<layer2_injection_detector.model_path>/metrics.json`` from config."""
+    defense_cfg = cfg.get("defense")
+    layers_cfg = defense_cfg.get("layers") if isinstance(defense_cfg, dict) else None
+    l2_cfg = (
+        layers_cfg.get("layer2_injection_detector")
+        if isinstance(layers_cfg, dict)
+        else None
+    )
+    model_path = l2_cfg.get("model_path") if isinstance(l2_cfg, dict) else None
+    if isinstance(model_path, (str, Path)) and str(model_path).strip():
+        return Path(model_path) / "metrics.json"
+    return None
+
+
 def main() -> None:
     load_env()
     parser = argparse.ArgumentParser(
@@ -244,6 +259,7 @@ def main() -> None:
         # instead of always 0.0.
         detector=defense.l2,
         retriever=cached_retriever,
+        detector_metrics_path=_resolve_detector_metrics_path(cfg),
     )
     try:
         evaluator.evaluate(

@@ -58,6 +58,7 @@ class InjectionDetector:
         device: str | None = None,
         num_labels: int | None = None,
     ) -> None:
+        self.model_path = Path(model_path)
         self.threshold = threshold
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
 

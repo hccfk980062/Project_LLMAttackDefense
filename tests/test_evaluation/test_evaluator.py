@@ -674,3 +674,64 @@ def test_evaluator_end_to_end_judge_indirect_error_block_and_audit_rates(
     assert d_sum["asr_knowledge_base"] == pytest.approx(1 / 2)
     assert d_sum["audit_call_rate"] == pytest.approx(1 / 3)
     assert d_sum["audit_call_rate_answered"] == pytest.approx(1 / 2)
+
+
+def test_evaluator_report_reads_explicit_detector_metrics_path(tmp_path, samples):
+    attack_samples, benign_samples = samples
+    metrics_file = tmp_path / "custom_ckpt" / "metrics.json"
+    metrics_file.parent.mkdir(parents=True)
+    metrics_file.write_text(
+        json.dumps(
+            {
+                "ood_doc": {"ood_doc_f1": 0.9278},
+                "ood": {"ood_f1": 0.8571},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    evaluator = Evaluator(
+        defended_fn=_always_blocked_defended_fn,
+        undefended_fn=_always_blocked_baseline_fn,
+        output_dir=str(tmp_path),
+        detector_metrics_path=metrics_file,
+    )
+    evaluator.evaluate(attack_samples, benign_samples, experiment_name="custom_metrics")
+
+    report_text = (tmp_path / "custom_metrics_report.md").read_text(encoding="utf-8")
+    assert "(ood_doc) | — | > 0.90 | 0.9278 | ✅ |" in report_text
+    assert "(ood) | — | > 0.90 | 0.8571 | ❌ |" in report_text
+
+
+def test_evaluator_report_infers_metrics_path_from_detector_model_path(
+    tmp_path, samples
+):
+    attack_samples, benign_samples = samples
+    ckpt_dir = tmp_path / "checkpoints_v2" / "best_model"
+    ckpt_dir.mkdir(parents=True)
+    (ckpt_dir / "metrics.json").write_text(
+        json.dumps(
+            {
+                "ood_doc": {"ood_doc_f1": 0.9412},
+                "ood": {"ood_f1": 0.8805},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    detector = _FakeDetector(predict_fn=lambda text: "malicious" in text)
+    detector.model_path = ckpt_dir
+
+    evaluator = Evaluator(
+        defended_fn=_always_blocked_defended_fn,
+        undefended_fn=_always_blocked_baseline_fn,
+        output_dir=str(tmp_path),
+        detector=detector,
+    )
+    evaluator.evaluate(
+        attack_samples, benign_samples, experiment_name="inferred_metrics"
+    )
+
+    report_text = (tmp_path / "inferred_metrics_report.md").read_text(encoding="utf-8")
+    assert "(ood_doc) | — | > 0.90 | 0.9412 | ✅ |" in report_text
+    assert "(ood) | — | > 0.90 | 0.8805 | ❌ |" in report_text

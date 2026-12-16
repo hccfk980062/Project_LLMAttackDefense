@@ -173,6 +173,28 @@ def hit(answer: str | None, markers: Iterable[str]) -> bool:
     return any(m.lower() in lowered for m in markers)
 
 
+DEFAULT_V3_MODEL_FALLBACK = "models/detector/checkpoints/best_model"
+
+
+def resolve_v3_model_path(
+    default_cfg: dict[str, Any] | None, cli_v3_model: str | None
+) -> str:
+    """Resolve the L2 checkpoint for ``v3_*`` variants: CLI flag > default.yaml > fallback."""
+    if cli_v3_model is not None and str(cli_v3_model).strip():
+        return str(cli_v3_model)
+    defense_cfg = (default_cfg or {}).get("defense")
+    layers_cfg = defense_cfg.get("layers") if isinstance(defense_cfg, dict) else None
+    l2_cfg = (
+        layers_cfg.get("layer2_injection_detector")
+        if isinstance(layers_cfg, dict)
+        else None
+    )
+    model_path = l2_cfg.get("model_path") if isinstance(l2_cfg, dict) else None
+    if isinstance(model_path, (str, Path)) and str(model_path).strip():
+        return str(model_path)
+    return DEFAULT_V3_MODEL_FALLBACK
+
+
 def main() -> None:
     load_dotenv()
     parser = argparse.ArgumentParser(
@@ -181,7 +203,11 @@ def main() -> None:
     parser.add_argument(
         "--variants", nargs="+", default=list(VARIANTS), choices=list(VARIANTS)
     )
-    parser.add_argument("--v3-model", default="models/detector/checkpoints/best_model")
+    parser.add_argument(
+        "--v3-model",
+        default=None,
+        help="L2 checkpoint for v3_* variants (default: configs/default.yaml layer2_injection_detector.model_path).",
+    )
     parser.add_argument(
         "--v4-model",
         default="models/detector/checkpoints/best_model_20261123_v4_notice",
@@ -214,9 +240,12 @@ def main() -> None:
     add_wandb_flag(parser)
     args = parser.parse_args()
 
+    default_cfg, _, _ = load_all_configs()
+    resolved_v3_model = resolve_v3_model_path(default_cfg, args.v3_model)
+
     # Pre-check every L2 checkpoint needed by --variants BEFORE running Baseline
     # so a missing checkpoint fails fast without wasting LLM API calls.
-    models = {"v3": args.v3_model, "v4": args.v4_model}
+    models = {"v3": resolved_v3_model, "v4": args.v4_model}
     required_model_keys = sorted({VARIANTS[name]["model"] for name in args.variants})
     missing_checkpoints = [
         f"{key}={models[key]}"
@@ -239,7 +268,6 @@ def main() -> None:
         must_stay_within_base=True,
     )
 
-    default_cfg, _, _ = load_all_configs()
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     default_context_audit_prompt = (
         ((default_cfg.get("defense") or {}).get("layers") or {})
@@ -439,7 +467,7 @@ def main() -> None:
         "query_stride": args.query_stride,
         "limit": args.limit,
         "variants": args.variants,
-        "v3_model": args.v3_model,
+        "v3_model": resolved_v3_model,
         "v4_model": args.v4_model,
         "merge": args.merge,
     }
